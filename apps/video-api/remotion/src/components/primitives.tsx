@@ -1,5 +1,5 @@
 import React from "react";
-import { AbsoluteFill, useCurrentFrame, useVideoConfig } from "remotion";
+import { useCurrentFrame, useVideoConfig } from "remotion";
 import { fitText } from "../style/fit";
 import { alpha, colors, fonts, fontSize, mu, mx, my, ON_DARK, shadows, WIDTH, HEIGHT } from "../style/tokens";
 
@@ -62,37 +62,6 @@ export const FitText: React.FC<{
     >
       {text}
     </div>
-  );
-};
-
-export const Background: React.FC = () => {
-  // base + subtle top gradient + faint dot grid, matching make_background().
-  const dots: React.ReactNode[] = [];
-  for (let i = 0; i < 17; i++) {
-    for (let j = 0; j < 9; j++) {
-      dots.push(
-        <circle
-          key={`${i}-${j}`}
-          cx={mx(i * 0.8 - 6.4)}
-          cy={my(j * 0.8 - 3.2)}
-          r={1.4}
-          fill="#303848"
-          opacity={0.25}
-        />,
-      );
-    }
-  }
-  return (
-    <AbsoluteFill style={{ backgroundColor: colors.bg }}>
-      <AbsoluteFill
-        style={{
-          background: `linear-gradient(180deg, ${colors.bgTop} 0%, rgba(18,22,31,0) 45%)`,
-        }}
-      />
-      <svg width={WIDTH} height={HEIGHT} style={{ position: "absolute" }}>
-        {dots}
-      </svg>
-    </AbsoluteFill>
   );
 };
 

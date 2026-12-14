@@ -16,7 +16,7 @@ from video_api.config import get_settings
 from video_api.db import SessionLocal, gc_job_workspaces, get_session, init_db, reap_stale_jobs
 from video_api.documents import Document, DocumentError, DocumentNotFound, DocumentStore, gc_documents
 from video_api.logging_setup import configure_logging
-from video_api.models import VideoJob
+from video_api.models import VideoJob, is_terminal as _is_terminal
 from video_api.capabilities import capabilities_payload, unsupported_languages_error
 from video_api.schemas import (
     BatchJobRef,
@@ -33,7 +33,7 @@ from video_api.schemas import (
 )
 from video_api.event_bus import channel_for, snapshot_of
 from video_api.storage import ensure_within, job_root
-from video_api.tasks import run_video_job
+from video_api.tasks import _abort_batch_secondaries, run_video_job
 from video_api.voices import VoiceSelectionError, resolve_voice, voices_payload
 
 
@@ -41,11 +41,54 @@ settings = get_settings()
 configure_logging(settings.log_level)
 logger = logging.getLogger(__name__)
 
-_TERMINAL_PREFIXES = ("failed",)
+def _require_llm_configured() -> None:
+    """Refuse jobs that can only fail on a missing/placeholder LLM key.
+
+    llm.py already raises on an empty key before any request, so that is
+    blocked here for a readable message. `change-me` (the .env.example value)
+    only fails against the official OpenAI API: a custom OPENAI_BASE_URL is
+    typically a local server that ignores the key, so it stays allowed.
+    """
+    if settings.fake_llm:
+        return
+    key = (settings.openai_api_key or "").strip()
+    if key == "" or (key == "change-me" and not (settings.openai_base_url or "").strip()):
+        raise HTTPException(
+            status_code=503,
+            detail="LLM not configured: set OPENAI_API_KEY to a real key (or VIDEO_API_FAKE_LLM=1 for a dry run)",
+        )
 
 
-def _is_terminal(status: str) -> bool:
-    return status == "completed" or status == "cancelled" or status.startswith(_TERMINAL_PREFIXES)
+def _production_config(request: VideoCreateRequest) -> dict:
+    """Production options with the engine resolved now (same rule as the worker:
+    request, else server default, else remotion) so status can report what ran."""
+    config = request.production_options().model_dump()
+    if not config.get("render_engine"):
+        default = (settings.render_engine or "").strip().lower()
+        config["render_engine"] = default if default in ("manim", "remotion") else "remotion"
+    return config
+
+
+def _enqueue(job_id: str, session: Session, *jobs_to_fail: VideoJob) -> str:
+    """Send the job to the broker; on failure mark rows failed and answer 503
+    instead of leaving ghost `queued` rows no worker will ever pick up."""
+    try:
+        return run_video_job.delay(job_id).id
+    except Exception as exc:
+        logger.exception("api.job.enqueue_failed job_id=%s", job_id)
+        for job in jobs_to_fail:
+            job.status = "failed_generation"
+            job.error_message = f"could not enqueue job: task broker unavailable ({type(exc).__name__})"
+            session.add(job)
+        session.commit()
+        raise HTTPException(status_code=503, detail="task broker unavailable; job was not queued") from exc
+
+
+def _safe_path(path: Path, root: Path) -> Path:
+    try:
+        return ensure_within(path, root)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail="artifact not found") from exc
 
 
 @asynccontextmanager
@@ -95,7 +138,9 @@ app = FastAPI(title=settings.app_name, version="0.2.0", lifespan=lifespan)
 
 
 def _status_response(job: VideoJob) -> VideoStatusResponse:
-    download_url = f"/v1/videos/{job.id}/download" if job.status == "completed" else None
+    # Retention deletes the file but leaves the row `completed`: only announce a link that works.
+    has_video = job.status == "completed" and job.final_video_path and Path(job.final_video_path).exists()
+    download_url = f"/v1/videos/{job.id}/download" if has_video else None
     report_url = f"/v1/videos/{job.id}/report" if job.report_path else None
     try:
         production = json.loads(job.production_config or "{}")
@@ -203,6 +248,7 @@ def create_video(request: VideoCreateRequest, session: Session = Depends(get_ses
             status_code=422,
             detail=f"unknown document_id {request.document_id}: upload the PDF with POST /v1/documents first",
         )
+    _require_llm_configured()
     language_error = unsupported_languages_error(settings, request.quality_profile, languages)
     if language_error:
         raise HTTPException(status_code=422, detail=language_error)
@@ -225,7 +271,7 @@ def create_video(request: VideoCreateRequest, session: Session = Depends(get_ses
         len(request.prompt),
         artifact_dir,
     )
-    production_config = request.production_options().model_dump()
+    production_config = _production_config(request)
     job = VideoJob(
         id=job_id,
         prompt=request.prompt,
@@ -242,10 +288,10 @@ def create_video(request: VideoCreateRequest, session: Session = Depends(get_ses
     )
     session.add(job)
     session.commit()
-    result = run_video_job.delay(job_id)
-    job.celery_task_id = result.id
+    task_id = _enqueue(job_id, session, job)
+    job.celery_task_id = task_id
     session.commit()
-    logger.info("api.job.enqueued job_id=%s task_id=%s status_url=/v1/videos/%s", job_id, result.id, job_id)
+    logger.info("api.job.enqueued job_id=%s task_id=%s status_url=/v1/videos/%s", job_id, task_id, job_id)
     return VideoCreateResponse(job_id=job_id, status_url=f"/v1/videos/{job_id}")
 
 
@@ -349,13 +395,14 @@ def _create_batch(
         len(request.prompt),
     )
     refs: list[BatchJobRef] = []
+    batch_jobs: list[VideoJob] = []
     primary_id: str | None = None
     for index, language in enumerate(languages):
         job_id = str(uuid4())
         is_primary = index == 0
         if is_primary:
             primary_id = job_id
-        production_config = request.production_options().model_dump()
+        production_config = _production_config(request)
         job = VideoJob(
             id=job_id,
             prompt=request.prompt,
@@ -373,6 +420,7 @@ def _create_batch(
             artifact_dir=str(job_root(settings.jobs_root, job_id)),
         )
         session.add(job)
+        batch_jobs.append(job)
         refs.append(
             BatchJobRef(
                 job_id=job_id,
@@ -386,16 +434,16 @@ def _create_batch(
     # Only the primary runs now; secondaries are fanned out by the worker after
     # the master blueprint exists.
     assert primary_id is not None
-    result = run_video_job.delay(primary_id)
+    task_id = _enqueue(primary_id, session, *batch_jobs)
     primary = session.get(VideoJob, primary_id)
     if primary is not None:
-        primary.celery_task_id = result.id
+        primary.celery_task_id = task_id
         session.commit()
     logger.info(
         "api.batch.enqueued batch_id=%s primary_job_id=%s task_id=%s secondaries=%d",
         batch_id,
         primary_id,
-        result.id,
+        task_id,
         len(languages) - 1,
     )
     return VideoCreateResponse(
@@ -467,7 +515,7 @@ _SSE_POLL_TIMEOUT_SECONDS = 1.0
 
 def _is_terminal_snapshot(payload: dict) -> bool:
     status = payload.get("status") or ""
-    return status in ("completed", "cancelled") or status.startswith("failed")
+    return _is_terminal(status)
 
 
 @app.get(
@@ -595,9 +643,8 @@ def delete_or_cancel_video(
     purge: bool = Query(
         default=False,
         description=(
-            "Force full removal (DB row + workspace) even for an active job. "
-            "Ignored when the job is already terminal, since terminal jobs "
-            "are always purged by DELETE."
+            "Rejected (409) on an active job: cancel it first. Redundant on a "
+            "terminal job, which DELETE always purges."
         ),
     ),
     session: Session = Depends(get_session),
@@ -607,9 +654,9 @@ def delete_or_cancel_video(
     The choice depends on the job's current status: an active job is cancelled
     cooperatively (unchanged from the previous behavior), a terminal one
     (completed / cancelled / failed_*) is fully purged — the DB row is
-    removed AND `artifact_dir` is recursively deleted. Passing `?purge=true`
-    on an active job first revokes the Celery task and then purges — useful
-    for a "clean up my dashboard" bulk action.
+    removed AND `artifact_dir` is recursively deleted. `?purge=true` on an
+    active job answers 409: a running render would keep writing into a
+    deleted workspace, so cancel it first.
 
     Returns `VideoStatusResponse` on the cancel path so existing clients keep
     working; returns `{"job_id": ..., "status": "deleted"}` on the purge path
@@ -621,15 +668,10 @@ def delete_or_cancel_video(
 
     terminal = _is_terminal(job.status)
 
-    if terminal or purge:
-        # Best-effort Celery revoke if the job was still running.
-        if job.celery_task_id and not terminal:
-            try:
-                from video_api.celery_app import celery_app
+    if purge and not terminal:
+        raise HTTPException(status_code=409, detail="job is still active: cancel it first (DELETE without purge), then purge")
 
-                celery_app.control.revoke(job.celery_task_id, terminate=True)
-            except Exception:
-                logger.exception("api.job.purge.revoke_failed job_id=%s", job_id)
+    if terminal:
         # Best-effort workspace cleanup — a failed rmtree must not leave a
         # dangling DB row, so we log and continue.
         artifact_dir = job.artifact_dir
@@ -642,7 +684,7 @@ def delete_or_cancel_video(
                 shutil.rmtree(artifact_dir, ignore_errors=True)
             except Exception:
                 logger.exception("api.job.purge.workspace_failed job_id=%s", job_id)
-        logger.info("api.job.purged job_id=%s was_terminal=%s", job_id, terminal)
+        logger.info("api.job.purged job_id=%s", job_id)
         return {"job_id": job_id, "status": "deleted"}
 
     # Cancel path — unchanged behavior for active jobs.
@@ -657,6 +699,8 @@ def delete_or_cancel_video(
             celery_app.control.revoke(job.celery_task_id)
         except Exception:
             logger.exception("api.job.revoke_failed job_id=%s", job_id)
+    # A queued primary never reaches the worker's epilogue, so release its batch here.
+    _abort_batch_secondaries(job.id, "cancelled")
     logger.info("api.job.cancelled job_id=%s", job_id)
     return _status_response(job)
 
@@ -678,6 +722,7 @@ def relaunch_video(job_id: str, session: Session = Depends(get_session)) -> Vide
     original = session.get(VideoJob, job_id)
     if original is None:
         raise HTTPException(status_code=404, detail="job not found")
+    _require_llm_configured()
     if original.batch_id:
         raise HTTPException(
             status_code=422,
@@ -708,8 +753,7 @@ def relaunch_video(job_id: str, session: Session = Depends(get_session)) -> Vide
     )
     session.add(clone)
     session.commit()
-    result = run_video_job.delay(new_id)
-    clone.celery_task_id = result.id
+    clone.celery_task_id = _enqueue(new_id, session, clone)
     session.add(clone)
     session.commit()
     return VideoCreateResponse(
@@ -727,10 +771,15 @@ def download_video(job_id: str, session: Session = Depends(get_session)) -> File
     if job is None:
         logger.warning("api.job.download_not_found job_id=%s", job_id)
         raise HTTPException(status_code=404, detail="job not found")
-    if job.status != "completed" or not job.final_video_path:
+    if job.status == "completed" and not job.final_video_path:
+        raise HTTPException(
+            status_code=410,
+            detail=f"video purged: files are deleted {settings.job_ttl_days:g} days after the last update (VIDEO_API_JOB_TTL_DAYS)",
+        )
+    if job.status != "completed":
         logger.info("api.job.download_not_ready job_id=%s status=%s", job_id, job.status)
         raise HTTPException(status_code=409, detail="video is not ready")
-    path = ensure_within(Path(job.final_video_path), settings.jobs_root)
+    path = _safe_path(Path(job.final_video_path), settings.jobs_root)
     if not path.exists():
         logger.error("api.job.download_missing_file job_id=%s path=%s", job_id, path)
         raise HTTPException(status_code=404, detail="video artifact missing")
@@ -752,7 +801,7 @@ def get_report(job_id: str, session: Session = Depends(get_session)) -> FileResp
     if not job.report_path:
         logger.info("api.job.report_not_available job_id=%s status=%s", job_id, job.status)
         raise HTTPException(status_code=404, detail="report not available")
-    path = ensure_within(Path(job.report_path), settings.jobs_root)
+    path = _safe_path(Path(job.report_path), settings.jobs_root)
     if not path.exists():
         logger.error("api.job.report_missing_file job_id=%s path=%s", job_id, path)
         raise HTTPException(status_code=404, detail="report artifact missing")
@@ -763,12 +812,12 @@ def get_report(job_id: str, session: Session = Depends(get_session)) -> FileResp
 @app.get("/v1/videos/{job_id}/artifacts/{artifact_path:path}", dependencies=[Depends(require_api_key)])
 def get_artifact(job_id: str, artifact_path: str, session: Session = Depends(get_session)) -> FileResponse:
     """Serve any file from the job workspace (blueprint.json, logs/*, reports/*,
-    snapshots, ...) — path-traversal-safe via ensure_within."""
+    snapshots, ...) — confined to the job's own directory (404 otherwise)."""
     job = session.get(VideoJob, job_id)
     if job is None:
         raise HTTPException(status_code=404, detail="job not found")
     workspace = Path(job.artifact_dir)
-    path = ensure_within(workspace / artifact_path, settings.jobs_root)
+    path = _safe_path(workspace / artifact_path, workspace)
     if not path.exists() or not path.is_file():
         raise HTTPException(status_code=404, detail="artifact not found")
     logger.info("api.job.artifact job_id=%s path=%s", job_id, path)

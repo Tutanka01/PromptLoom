@@ -30,7 +30,6 @@ import platform
 import re
 import threading
 import time
-import uuid
 import wave
 from pathlib import Path
 
@@ -124,6 +123,14 @@ AUDIO_TOKENS_PER_SECOND = 12.5
 _MIN_CHARS_PER_SECOND = 5.0
 _TOKEN_HEADROOM = 1.5
 _MIN_NEW_TOKENS = 256
+# Han/kana/hangul carry a syllable or word per character: slow Chinese runs
+# ~3 chars/s, so the alphabetic floor would under-budget it (and flag it as a
+# runaway). 2.0 keeps the same ~1.5x margin below the slowest realistic pace.
+_MIN_CJK_CHARS_PER_SECOND = 2.0
+_CJK_RE = re.compile("[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]")
+# Audio this close to a segment's own budget is a runaway, not narration
+# (legit speech needs ~1/1.5 of the budget; Chinese below ~3.5 chars/s would trip).
+_DIVERGENCE_RATIO = 0.95
 MOSS_GENERATION_PARAMETERS = {
     "text_temperature": 1.5,
     "text_top_p": 1.0,
@@ -169,18 +176,16 @@ def _image_identity(configured: str) -> str:
     match = _OCI_DIGEST_RE.search(configured.strip().lower())
     if match:
         return match.group(1)
-    nonce = hashlib.sha256(uuid.uuid4().bytes).hexdigest()
-    if configured:
-        logger.warning(
-            "TTS_SERVER_IMAGE_DIGEST is not an immutable sha256 digest; "
-            "persistent CAS reuse is isolated to this process boot"
-        )
-    else:
-        logger.warning(
-            "TTS_SERVER_IMAGE_DIGEST is unset; persistent CAS reuse is "
-            "isolated to this process boot"
-        )
-    return f"boot-sha256:{nonce}"
+    # Stable across restarts so the 30-day CAS survives them. Model/codec
+    # revisions and torch/transformers/qwen-tts versions are already in the key;
+    # what an unpinned identity cannot see is a rebuilt image with the same
+    # versions but different system libraries or code.
+    logger.warning(
+        "TTS_SERVER_IMAGE_DIGEST is %s; cache reuse is not isolated between image "
+        "rebuilds (set an immutable sha256 digest to isolate them)",
+        "not an immutable sha256 digest" if configured else "unset",
+    )
+    return "unpinned-sha256:" + hashlib.sha256(configured.strip().encode()).hexdigest()
 
 
 def estimate_new_tokens(text: str, ceiling: int) -> int:
@@ -189,11 +194,27 @@ def estimate_new_tokens(text: str, ceiling: int) -> int:
     Bounded by ``ceiling`` (the configured hard cap) above and ``_MIN_NEW_TOKENS``
     below so short segments still get a usable budget.
     """
-    seconds = max(1.0, len(text) / _MIN_CHARS_PER_SECOND)
+    cjk = len(_CJK_RE.findall(text))
+    seconds = max(1.0, cjk / _MIN_CJK_CHARS_PER_SECOND + (len(text) - cjk) / _MIN_CHARS_PER_SECOND)
     estimate = int(seconds * AUDIO_TOKENS_PER_SECOND * _TOKEN_HEADROOM)
     # The hard ceiling always wins, even over the floor (a ceiling below the
     # floor is unusual but must still be honoured).
     return min(ceiling, max(_MIN_NEW_TOKENS, estimate))
+
+
+def _refuse_runaway(seconds: float, text: str, cap_tokens: int) -> None:
+    """Fail a segment whose audio reached its own token budget.
+
+    A batch shares one ``max_new_tokens`` (the longest text's), so a short
+    segment that never emits its end token runs past its own budget without
+    tripping the batch cap: compare each segment to its own estimate.
+    """
+    budget = cap_tokens / AUDIO_TOKENS_PER_SECOND
+    if seconds >= _DIVERGENCE_RATIO * budget:
+        raise RuntimeError(
+            f"TTS segment of {len(text)} chars ran to {seconds:.1f}s, past its {budget:.1f}s "
+            "budget: the model failed to stop."
+        )
 
 
 class EngineNotReady(RuntimeError):
@@ -770,7 +791,8 @@ class MossEngine(BaseEngine):
         ]
         # A batch runs until its longest sequence stops, so the budget is the max
         # over its segments; short ones still stop early on their own end token.
-        max_new = max(estimate_new_tokens(text, self.settings.max_new_tokens) for text in texts)
+        caps = [estimate_new_tokens(text, self.settings.max_new_tokens) for text in texts]
+        max_new = max(caps)
         with torch.no_grad():
             batch = processor(conversations, mode="generation")
             input_ids = batch["input_ids"].to(device)
@@ -787,24 +809,16 @@ class MossEngine(BaseEngine):
                 f"MOSS TTS returned {len(messages)} messages for {len(out_paths)} segments."
             )
         sampling_rate = processor.model_config.sampling_rate
-        cap_seconds = max_new / AUDIO_TOKENS_PER_SECOND
-        for message, text, out_path in zip(messages, texts, out_paths):
+        for message, text, cap, out_path in zip(messages, texts, caps, out_paths):
             if message is None or not message.audio_codes_list:
                 raise RuntimeError("MOSS TTS returned no decoded audio.")
             samples = message.audio_codes_list[0].to(torch.float32).cpu().numpy()
+            _refuse_runaway(len(samples) / float(sampling_rate), text, cap)
             # Written via soundfile, not torchaudio.save: torchaudio >= 2.9
             # delegates saving to the optional `torchcodec` package, absent from
             # the image. PCM16 keeps the WAV readable by the stdlib `wave`
             # duration probe and halves the size vs float32.
             sf.write(str(out_path), samples, sampling_rate, subtype="PCM_16")
-            if len(samples) / float(sampling_rate) >= 0.95 * cap_seconds:
-                logger.warning(
-                    "engine.generate.hit_token_cap chars=%d max_new=%d seconds=%.1f "
-                    "(audio may be truncated or the model failed to stop)",
-                    len(text),
-                    max_new,
-                    len(samples) / float(sampling_rate),
-                )
 
     def info(self) -> dict:
         data = super().info()
@@ -1031,7 +1045,8 @@ class Qwen3Engine(BaseEngine):
                 "speaker embedding only (lower quality); add the clip's exact transcript",
                 reference.name,
             )
-        max_new = max(estimate_new_tokens(text, self.settings.max_new_tokens) for text in texts)
+        caps = [estimate_new_tokens(text, self.settings.max_new_tokens) for text in texts]
+        max_new = max(caps)
         wavs, sample_rate = self._model.generate_voice_clone(
             text=list(texts),
             language=language_name,
@@ -1047,19 +1062,11 @@ class Qwen3Engine(BaseEngine):
             raise RuntimeError(
                 f"Qwen3-TTS returned {sample_rate} Hz audio, expected {self._sample_rate} Hz."
             )
-        cap_seconds = max_new / AUDIO_TOKENS_PER_SECOND
-        for wav, text, out_path in zip(wavs, texts, out_paths):
+        for wav, text, cap, out_path in zip(wavs, texts, caps, out_paths):
             if wav is None or getattr(wav, "ndim", 1) != 1 or len(wav) == 0:
                 raise RuntimeError("Qwen3-TTS returned no mono audio for a segment.")
+            _refuse_runaway(len(wav) / float(sample_rate), text, cap)
             sf.write(str(out_path), wav, sample_rate, subtype="PCM_16")
-            if len(wav) / float(sample_rate) >= 0.95 * cap_seconds:
-                logger.warning(
-                    "engine.generate.hit_token_cap chars=%d max_new=%d seconds=%.1f "
-                    "(audio may be truncated or the model failed to stop)",
-                    len(text),
-                    max_new,
-                    len(wav) / float(sample_rate),
-                )
 
     def info(self) -> dict:
         data = super().info()

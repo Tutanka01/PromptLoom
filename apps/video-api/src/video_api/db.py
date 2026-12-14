@@ -9,7 +9,7 @@ from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from video_api.config import get_settings
-from video_api.models import Base, VideoJob
+from video_api.models import Base, VideoJob, terminal_clause
 
 logger = logging.getLogger(__name__)
 
@@ -64,8 +64,7 @@ def reap_stale_jobs(max_age_hours: float) -> int:
             stale = (
                 session.query(VideoJob)
                 .filter(
-                    VideoJob.status != "completed",
-                    VideoJob.status.notlike("failed%"),
+                    ~terminal_clause(VideoJob.status),
                     VideoJob.updated_at < cutoff,
                 )
                 .all()
@@ -132,11 +131,7 @@ def gc_job_workspaces(jobs_root, ttl_days: float) -> int:
             candidates = (
                 session.query(VideoJob)
                 .filter(VideoJob.updated_at < cutoff)
-                .filter(
-                    (VideoJob.status == "completed")
-                    | (VideoJob.status == "cancelled")
-                    | VideoJob.status.like("failed%")
-                )
+                .filter(terminal_clause(VideoJob.status))
                 .all()
             )
             for job in candidates:

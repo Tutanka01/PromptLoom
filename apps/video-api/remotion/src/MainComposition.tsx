@@ -96,7 +96,8 @@ const SceneFrame: React.FC<{
     interpolate(frame, [0, inFrames], [0, 1], { extrapolateLeft: "clamp", extrapolateRight: "clamp" }),
   );
   const exit = smooth(
-    interpolate(frame, [dur - outFrames, dur - 1], [1, 0], { extrapolateLeft: "clamp", extrapolateRight: "clamp" }),
+    // Scenes of <= 20 frames have outFrames = 1: keep the range increasing.
+    interpolate(frame, [Math.min(dur - outFrames, dur - 2), dur - 1], [1, 0], { extrapolateLeft: "clamp", extrapolateRight: "clamp" }),
   );
 
   let transform = "";

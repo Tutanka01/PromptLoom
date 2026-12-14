@@ -120,3 +120,38 @@ def test_text_helper_with_unicode_is_allowed() -> None:
     )
 
     validate_scene_ast_security(code, "Scene1_HookEN")
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        "from pathlib import Path",  # pathlib is no longer an allowed import
+        "x = Path('/proc/self/environ').read_text()",
+        "getattr(__builtins__, 'ex' + 'ec')('1')",
+        "x = ().__class__.__base__.__subclasses__()",
+        "g = vars(self)",
+        "x = (ROOT / '/proc/1/environ').read_text()",
+        "x = type(ROOT)('/data/jobs').iterdir()",
+        "x = DURATIONS_FILE.parent",
+        "x = load_json('/proc/1/environ', {})",
+        "x = np.load('/etc/passwd')",
+        "np.savetxt('/tmp/x', [1])",
+        "x = Code(file_name='/etc/passwd')",
+        "x = ImageMobject('/etc/passwd')",
+        "self.add_sound('/etc/passwd')",
+    ],
+)
+def test_sandbox_escapes_are_rejected(snippet: str) -> None:
+    code = _VALID_SCENE.replace("self.begin_sync()", f"{snippet}\n        self.begin_sync()")
+    if snippet.startswith("from "):
+        code = snippet + "\n" + _VALID_SCENE
+    with pytest.raises(ValueError):
+        validate_scene_ast_security(code, "Scene1_HookEN")
+
+
+def test_common_manim_methods_stay_allowed() -> None:
+    code = _VALID_SCENE.replace(
+        "self.begin_sync()",
+        "node = Circle()\n        node.save_state()\n        node.restore()\n        self.begin_sync()",
+    )
+    validate_scene_ast_security(code, "Scene1_HookEN")

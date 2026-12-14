@@ -77,12 +77,24 @@ Le blueprint est valide par Pydantic.
 Regles principales :
 
 - `slug` en kebab-case minuscule.
-- 3 a 14 scenes.
+- le nombre de scenes suit la duree : le prompt (`duration_policy.scene_count`)
+  demande une scene toutes les 20 a 25 secondes (`timing.scene_count_range`,
+  minimum 3 : 7-9 a 180 s, 12-15 a 300 s, 24-30 a 600 s, 36-45 a 900 s) ; le
+  schema accepte une fenetre plus large, une scene toutes les 12 a 30 s
+  (`timing.accepted_scene_count_range`, 75 scenes au plus). En deux passes, le
+  plan qui sort de cette fenetre est redemande une fois avec l'erreur.
+- Manim ecrit tout le blueprint en un seul appel : son nombre de scenes garde le
+  plafond historique de 14 (`timing.MANIM_SCENE_CAP`), au-dela la reponse ne
+  tiendrait plus dans `VIDEO_API_LLM_MAX_TOKENS`. Une video Manim longue a donc
+  des scenes plus longues : le prompt en demande assez pour rester sous 70 s par
+  scene (13-14 scenes a 900 s), le schema accepte jusqu'a 75 s par scene
+  (`timing.manim_scene_range`). Toute duree de 20 a 900 s reste faisable.
+- une scene Remotion dure 45 s au plus (`timing.MAX_SCENE_SECONDS`) ; la
+  normalisation ramene une duree planifiee plus longue a 45 s.
 - par defaut, une video vise 240 secondes.
 - `subject_area` vaut `math`, `physics`, `cs`, `biology`, `chemistry`, `engineering` ou `general_stem`.
 - `difficulty` vaut `intro`, `intermediate` ou `advanced`.
 - `learning_objectives` contient 1 a 5 objectifs concis.
-- pour une cible 180-300 secondes, le blueprint doit utiliser 8 a 12 scenes.
 - chaque scene a un `duration_seconds` coherent avec la duree cible.
 - chaque scene choisit une primitive visuelle approuvee : `concept_map`, `process_flow`, `layered_system`, `timeline`, `equation_transform`, `graph_plot`, `comparison_table`, `cycle_diagram`, `spatial_model`, `recap_map`.
 - chaque scene a une cle du type `Scene1_HookEN`.
@@ -157,6 +169,66 @@ Le nombre de tentatives est controle par :
 ```text
 VIDEO_API_MAX_REPAIR_ATTEMPTS=2
 ```
+
+La famille de l'erreur vient de l'etape qui a echoue, pas du message. Seule
+une erreur de narration ou de duree (blueprint invalide, video finale trop
+courte ou figee, revue visuelle, `MotionQualityError`) peut reecrire une
+narration. Toute autre erreur (code de scene, rendu, voix, assemblage) garde la
+narration mot pour mot ; si elle ne nomme aucune scene, le blueprint revient
+inchange et la tentative suivante relance l'etape echouee, puis le job echoue
+avec cette erreur si elle se reproduit.
+
+Remotion : une reparation ne redemande jamais tout le blueprint en un appel
+(au-dela d'environ 6 scenes la reponse serait tronquee). Si le blueprint
+precedent est valide, son plan est garde et ses scenes sont reecrites une par
+une, en parallele (`VIDEO_API_LLM_PARALLEL`), avec l'erreur : seulement les
+scenes que l'erreur nomme (`Scene4_...EN`), sinon toutes (erreur de narration
+ou de duree seulement). Les autres scenes restent identiques, donc leur voix en
+cache est reutilisee. Une `MotionQualityError` (melange de composants) ou un
+blueprint jamais valide refait le plan puis toutes les scenes par la generation
+en deux passes. Un plan hors de la fenetre de scenes apres ses 2 essais fait
+echouer la passe tout de suite. Le repli en une passe n'est tente que si
+toutes les scenes tiennent dans une reponse (`VIDEO_API_LLM_MAX_TOKENS // 1200`
+scenes, soit les cibles de moins de 175 s par defaut) ; sinon l'erreur de la
+passe en deux temps remonte telle quelle. La reparation Manim reste un appel
+unique, borne par le plafond de 14 scenes ci-dessus ; hors erreur de narration,
+elle recopie la narration precedente.
+
+Un job a un budget d'appels LLM (`llm_call_budget`) : 10 par scene planifiee
+plus 30, soit 330 a 600 s. Il compte tous les appels du job (`llm_usage`, toutes
+tentatives confondues) ; au-dela, le prochain appel du blueprint, de la
+reparation ou de la traduction fait echouer le job avec un message explicite,
+sans nouvelle reparation.
+
+Pas de reparation quand le fournisseur refuse la requete elle-meme (HTTP 401,
+403 ou 404 : cle invalide ou expiree, droits, modele ou URL inconnus) : le job
+echoue tout de suite en `failed_generation` (`LLMConfigurationError`), avec un
+message qui demande de verifier `OPENAI_API_KEY`, `OPENAI_BASE_URL` et
+`OPENAI_MODEL`. Les erreurs transitoires (429, 5xx, timeout) gardent les
+nouveaux essais du client et la reparation. Une reponse coupee par
+`VIDEO_API_LLM_MAX_TOKENS` (`finish_reason=length`) leve une erreur explicite au
+lieu d'un JSON tronque.
+
+## Traduction d'un batch
+
+Une langue secondaire traduit le blueprint maitre par groupes de scenes
+(`VIDEO_API_LLM_MAX_TOKENS // 1200` scenes par appel, 6 par defaut), en
+parallele (`VIDEO_API_LLM_PARALLEL`) : une video de 10 min (24 a 30 scenes)
+fait 4 a 5 appels. La structure est recopiee du maitre (cles, composants,
+durees, props) : de la traduction, seules les chaines affichables des props
+sont reprises (titres, libelles, legendes, puces), sur les cles du maitre ; le
+code, les commandes, les identifiants, `figure_id`, les nombres, formules,
+icones et couleurs restent ceux du maitre. Un groupe qui change le nombre de
+scenes, d'items ou d'ancres est redemande (`VIDEO_API_BLUEPRINT_SCENE_ATTEMPTS`)
+puis fait echouer la traduction. Une ancre absente de la narration traduite est
+redemandee, puis gardee et tracee dans `degradations` (l'item retombe sur son
+timing par defaut).
+
+Une traduction qui echoue (groupe en echec ou blueprint traduit invalide) n'est
+jamais reparee : la tentative suivante du job retraduit le maitre, et le job
+echoue clairement si l'echec persiste. Il en va de meme pour toute autre erreur
+d'un job secondaire, Manim comme Remotion : aucune langue secondaire ne
+replanifie un contenu different.
 
 ## Conseils pour choisir un modele
 

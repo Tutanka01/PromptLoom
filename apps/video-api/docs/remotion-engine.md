@@ -1,9 +1,9 @@
 # Moteur de rendu Remotion (video-api)
 
-Moteur de rendu alternatif à Manim, activé par `VIDEO_API_RENDER_ENGINE=remotion`.
-Une requête API → un blueprint LLM → TTS Chatterbox → rendu Remotion → assemble
-ffmpeg → vérif → MP4. **Manim reste le défaut** ; bascule par variable d'env, zéro
-régression sur l'existant.
+Moteur de rendu par défaut (`VIDEO_API_RENDER_ENGINE=remotion`, valeur par défaut
+du code). Une requête API → un blueprint LLM → TTS → rendu Remotion → assemble
+ffmpeg → vérif → MP4. Manim reste disponible sur demande : `render_engine: "manim"`
+dans la requête ou `VIDEO_API_RENDER_ENGINE=manim` côté serveur.
 
 ## Principe : même couture que Manim
 
@@ -37,6 +37,36 @@ défaut **30** via `VIDEO_API_RENDER_FPS`). Le rendu est **silencieux**
 `verify_mp4`. Prompt + normalisation : `pipeline/remotion_blueprint.py`
 (`expr → points` échantillonnés en sandbox, clamp des ranges, alias de champs).
 
+### Rythme : pas de diaporama commenté
+
+- **Nombre de scènes** : une scène toutes les 20 à 25 s, à toute durée
+  (`duration_policy.scene_count`, voir `llm-contract.md`), 45 s au plus par scène.
+  En deux passes, chaque scène est un appel LLM (parallélisés par
+  `VIDEO_API_LLM_PARALLEL`, 3 par défaut) : une vidéo de 10 min fait 1 appel de
+  plan + 24 à 30 appels de scène, contre 1 + 9 à 14 avant.
+- **Ancres réparties** (`validate_scene_payload`) : une scène à 2 ancres ou plus
+  est rejetée s'il reste plus de 12,5 s de narration estimée après sa dernière
+  ancre (mots restants à `timing.ESTIMATION_WPM`). Sinon l'image se figeait
+  pendant que la voix continuait. Une phrase de conclusion naturelle passe.
+  La recherche d'ancre suit l'écriture de la narration : latin par le même
+  appariement que l'audio aligné ; arabe et autres écritures par mots entiers
+  normalisés (NFKC, sans harakat ni tatweel) ; CJK/thaï par caractères.
+- **Arabe et CJK** : l'aligneur ne garde que l'alphabet latin, ces narrations
+  n'ont donc pas d'horodatage de mots. Leurs repères restent au timing par
+  défaut (les quelques mots latins, « TCP », « 1991 », ne sont pas utilisés).
+- **Libellés courts** : un libellé d'item (puces, couches, étapes, nœuds,
+  colonnes, annotations, barres) de plus de 12 mots alphabétiques (opérateurs
+  et nombres exclus), ou de plus de 20 caractères CJK/thaï, est rejeté comme
+  phrase recopiée. QuoteScene sans citation,
+  SplitFocusScene sans deux panneaux valides et ZoomNarrative/NetworkMap à moins
+  de 2 items sont aussi renvoyés au LLM au lieu de tomber en silence sur une liste.
+- Ces rejets passent par les nouveaux essais existants
+  (`VIDEO_API_BLUEPRINT_SCENE_ATTEMPTS`). Après le dernier essai, la scène est
+  gardée et tracée dans `degradations` ; si la normalisation doit inventer une
+  liste, elle prend les 5 premiers mots de chaque phrase (« … »), jamais la
+  phrase entière, et l'écrit aussi dans `degradations`.
+- **Mesure** : `report.json` → `rhythm` (voir `advanced-production.md`).
+
 ### Palette de composants testés (`remotion/src/scenes/data/scenes.tsx`)
 
 | Composant            | Props clés |
@@ -44,7 +74,7 @@ défaut **30** via `VIDEO_API_RENDER_FPS`). Le rendu est **silencieux**
 | `TitleScene`         | `title, subtitle?, accent?` (carte de section ; jamais en scène 1) |
 | `BulletScene`        | `title, bullets[2-5], icons?, caption?, accent?` (avec icônes : liste d'un côté, grand médaillon de l'icône en cours de l'autre) |
 | `FormulaScene`       | `title, formulas[1-3] (LaTeX/KaTeX), caption?` |
-| `CodeScene`          | `title, code, lang, codeTitle?, caption?` |
+| `CodeScene`          | `title, code, lang, codeTitle?, caption?` ; `lang` parmi `python, c, cpp, bash, tsx, javascript, typescript, sql, rust, go, java, json, yaml` (coloration), tout autre langage s'affiche en texte brut |
 | `PlotScene`          | `title, expr|points|curves[{expr\|points,label,dash?,color?}], markers?[{x,y,label?,guides?}], xRange, yRange? (omit → auto-fit), sweep?, area?, xLabel?, yLabel?` |
 | `DiagramScene`       | `title, nodes[{id,label,x(-6..6),y(-3..3),color?}], edges[{from,to,label?}]` |
 | `ComparisonScene`    | `title, left{label,items[2-5]}, right{label,items[2-5]}, caption?` |
@@ -99,6 +129,47 @@ leur libellé (bornés par le voisin), flèches arrêtées au bord des cartes (p
 visible) et libellés d'arêtes affichés ; libellés de `TimelineScene`/`FlowScene`
 bornés à leur emplacement ; colonnes de `ComparisonScene` dimensionnées au
 contenu et centrées.
+
+Caméra qui suit la voix (`remotion/src/style/camera.ts`) : le mécanisme de
+`FigureScene` (keyframes par cue, `translate + scale`, déplacement adouci,
+cadre borné à la zone de rendu) est partagé avec les scènes palette. Un
+mouvement dure 0,8 s dans une scène palette quelle que soit sa longueur (au
+plus 10 % d'une scène très courte) ; dans `FigureScene`, 12 images de part et
+d'autre du cue, entre 1,5 % et 5 % de la scène.
+`DiagramScene`, `NetworkMapScene` (nœud + voisins déjà montrés),
+`TimelineScene`, `FlowScene` (étape atteinte par le jeton), `MemoryScene`
+(cellule citée), `LayeredSystemScene` (centre de la couche), `ComparisonScene`
+(colonne) et `BulletScene` en colonne unique (puce avec la précédente) cadrent
+l'élément qui vient d'apparaître à chacun de ses cues, puis reviennent au plan
+large ~6 s après le
+dernier (au plus tard 1,2 s avant la fin). Cues à moins de 4 s : un seul cadre
+qui les englobe ; cadre tenu plus de 10 s : retour au plan large à mi-chemin.
+Plan large (`baseShot`) : le contenu final de la scène (union de ses boîtes)
+est centré et agrandi pour occuper ~0,86 de la largeur ou ~0,72 de la hauteur
+de la bande (×1,7 au plus ; identité s'il remplit déjà la bande). Les scènes
+en rangée, limitées par la largeur, agrandissent plutôt leurs éléments quand
+ils sont peu nombreux : cartes et texte de `DiagramScene` jusqu'à ×1,6 selon
+l'écart entre voisins d'une même rangée, `TimelineScene` et `FlowScene`
+jusqu'à ×1,45 selon le nombre d'étapes, items de `ComparisonScene` jusqu'à
+60 px tant que la grille tient dans ~3/4 de la hauteur ; leurs cadres par cue
+zooment d'autant moins. `BulletScene` prend la plus grande taille (≤ 54 px)
+qui tient en largeur et en hauteur, puis le plan large l'agrandit ; aucun
+cadre n'y dépasse ~96 px de texte.
+Choix du cadre (`frameSubject`) : le sujet est centré dans la bande visible
+(la vue peut déborder de la bande, elle ne montre alors que du fond) et occupe
+environ 0,42 de sa largeur (au plus 0,62 de sa hauteur), zoom d'au moins ×1,12
+au-delà du plan large et d'au plus ×2,2. Aucune boîte ni aucun texte visible pendant le cadre n'est coupé par le
+bord : une boîte traversée rejoint le sujet si un zoom utile reste possible,
+sinon le zoom change jusqu'à la laisser nettement dedans ou dehors ; à défaut,
+plan large. Seule la bande de contenu zoome, découpée entre titre et légende ;
+le fond ne bouge pas. Sans cue, avec moins de deux cadres, ou si
+aucun cadre n'est retenu (scène trop courte), la scène reste fixe sur son plan
+large ; sans transformation ni découpe si celui-ci est l'identité. Pas de caméra pour `CodeScene`,
+`FormulaScene`, `TerminalScene`, `PlotScene`, `BarChartScene`, `SplitFocusScene`
+(texte pleine largeur ou géométrie calculée dans le composant). Les fenêtres
+d'animation construites à partir d'un cue (`beat`/`appear`/`dimAt`/`tailFade`)
+deviennent un échelon au lieu de lever l'erreur Remotion quand elles
+s'effondrent (cue tardif).
 
 Côté Python, `normalize_remotion_blueprint` ne coupe plus un libellé au milieu
 d'un mot : `_clip` coupe au dernier mot entier avec « … » et ses bornes sont
@@ -267,7 +338,7 @@ Image partagée api/worker/test → le flag marche sans rebuild.
 ## Activation
 
 ```bash
-# .env a la racine ou environnement Compose
+# .env a la racine ou environnement Compose ; remotion est deja le defaut
 VIDEO_API_RENDER_ENGINE=remotion
 # (optionnel) forcer 100% palette, sans code libre
 VIDEO_API_SCENE_CODER_ENABLED=0

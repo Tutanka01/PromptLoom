@@ -34,6 +34,7 @@ from typing import Any
 
 from video_api import llm_usage
 from video_api.config import Settings
+from video_api.pipeline.manim_render import clean_env
 from video_api.languages import text_direction
 
 logger = logging.getLogger(__name__)
@@ -56,8 +57,87 @@ _FORBIDDEN = [
     (re.compile(r"\bWebSocket\b"), "WebSocket"),
     (re.compile(r"\b(local|session)Storage\b"), "web storage"),
     (re.compile(r"document\s*\.\s*cookie"), "document.cookie"),
-    (re.compile(r'from\s+["\']fs["\']'), "fs import"),
+    # Obvious ways round the checks above (a global object reached as a value,
+    # by computed key, or via the Function constructor).
+    (re.compile(r"(?<![\w.])(globalThis|window|self|document)\b(?=\s*[.\[;,)])|=\s*(globalThis|window|self|document)\b"), "global object access"),
+    (re.compile(r"\bconstructor\s*\.\s*constructor|\.\s*constructor\s*\("), "constructor chain"),
+    (re.compile(r"\bFunction\s*\("), "Function()"),
+    (re.compile(r"\bimport\s*\.\s*meta\b"), "import.meta"),
+    (re.compile(r"\bnavigator\b|\bsendBeacon\b"), "navigator / sendBeacon"),
 ]
+# shortcut: a regex blacklist on TSX only reduces the attack surface, it is not a
+# sandbox (a determined generator can still hide a global, e.g. behind an
+# apostrophe in JSX text, and the generated code runs under the worker's uid).
+# Real isolation = run the render under a separate uid with no access to
+# /proc/1/environ; until then, do not expose the API to untrusted prompts.
+_FS_IMPORT_RE = re.compile(r'from\s+["\']fs["\']')
+# JSX text sitting between `>`/`}` and `<`/`{`. Text holding code-looking
+# characters is left alone, so `a > window["x"] < b` is still scanned as code.
+_JSX_TEXT_RE = re.compile(r"(?<=[>}])[^<>{}()\[\]=;$`]+(?=[<{])")
+
+
+def _mask_non_code(code: str) -> str:
+    """Blank string contents, comments and JSX text so the forbidden-API
+    patterns only see code ("sliding window" in a label is not an API use).
+    A template's `${...}` stays code. Same length as the input."""
+    code = _JSX_TEXT_RE.sub(lambda m: " " * len(m.group()), code)
+    out: list[str] = []
+    braces: list[int] = []  # one entry per open `${`: the brace depth inside it
+    i, n = 0, len(code)
+    in_template = False
+    while i < n:
+        c = code[i]
+        if in_template:
+            if c == "\\":
+                out.append("  ")
+                i += 2
+            elif c == "`":
+                in_template = False
+                out.append(c)
+                i += 1
+            elif c == "$" and code[i + 1 : i + 2] == "{":
+                braces.append(0)
+                in_template = False
+                out.append("${")
+                i += 2
+            else:
+                out.append(" " if c != "\n" else c)
+                i += 1
+            continue
+        if c in "\"'":
+            j = i + 1
+            while j < n and code[j] != c and code[j] != "\n":
+                j += 2 if code[j] == "\\" else 1
+            out.append(c + " " * (min(j, n) - i - 1) + (c if j < n and code[j] == c else ""))
+            i = min(j, n - 1) + 1
+        elif c == "`":
+            in_template = True
+            out.append(c)
+            i += 1
+        elif code.startswith("//", i):
+            j = code.find("\n", i)
+            j = n if j < 0 else j
+            out.append(" " * (j - i))
+            i = j
+        elif code.startswith("/*", i):
+            j = code.find("*/", i + 2)
+            j = n if j < 0 else j + 2
+            out.append("".join(ch if ch == "\n" else " " for ch in code[i:j]))
+            i = j
+        else:
+            if braces:
+                if c == "{":
+                    braces[-1] += 1
+                elif c == "}":
+                    if braces[-1] == 0:
+                        braces.pop()
+                        in_template = True
+                    else:
+                        braces[-1] -= 1
+            out.append(c)
+            i += 1
+    return "".join(out)
+
 
 _IMPORT_RE = re.compile(r"""^\s*import\s+[^;]*?from\s+['"]([^'"]+)['"]""", re.MULTILINE)
 
@@ -77,7 +157,7 @@ Write ONE self-contained scene component. Output ONLY TypeScript/TSX code — no
 
 Hard rules (a violation makes the scene unusable):
 - Export exactly: `export const {KEY}: React.FC<any> = ({{ dur, ...props }}) => {{ ... }}` where {KEY} is the scene key.
-- Import ONLY from "react", "remotion", and the project barrel "../../lib". Never import anything else, never read files or the network.
+- Import ONLY from "react", "remotion", and the project barrel "../../lib". Never import anything else, never read files or the network. Never use `globalThis`, `window`, `self`, `document`, `navigator`, `import.meta`, `Function(`, `.constructor`, `eval`, `fetch`, `require`, `process`, `localStorage` or `WebSocket` (even in comments or strings, the scan is textual): none are needed to draw a scene.
 - The scene length in frames is the `dur` prop. Drive every animation from `const frame = useCurrentFrame()` and `const p = frame / dur` (0..1). Do NOT fade the whole scene in/out yourself — the composition's SceneFrame owns the scene envelope and transition; just keep your last beat settling before p≈0.9.
 - If `props.cues` (array of number|null) is present, it holds narration-synced reveal ratios per visual item: use `cueOr(cues, i, fallback)` from ../../lib so item i appears when its words are spoken.
 - Time an item's START with p (a cue), but its fade/grow in FRAMES, about 0.4-0.7 s (`interpolate(frame, [s, s + 0.6 * fps], ...)` with `fps` from useVideoConfig): scenes often last a minute, where a window like p..p+0.1 is a 6-second fade that leaves the frame looking empty.
@@ -426,8 +506,11 @@ def _strip_fences(raw: str) -> str:
 def _validate_static(code: str, scene_key: str) -> None:
     if f"export const {scene_key}" not in code:
         raise ValueError(f"scene must export `export const {scene_key}: React.FC<any>`")
+    if _FS_IMPORT_RE.search(code):
+        raise ValueError("forbidden API in generated scene: fs import")
+    masked = _mask_non_code(code)
     for pattern, label in _FORBIDDEN:
-        if pattern.search(code):
+        if pattern.search(masked):
             raise ValueError(f"forbidden API in generated scene: {label}")
     for spec in _IMPORT_RE.findall(code):
         if spec not in _ALLOWED_IMPORTS:
@@ -483,6 +566,7 @@ def _batch_smoke_check(
                 "--noEmit",
             ],
             cwd=remotion_dir,
+            env=clean_env(),
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -551,7 +635,7 @@ registerRoot(() => (
 
 
 def _run(cmd: list[str], cwd: Path, timeout: int, label: str) -> None:
-    proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+    proc = subprocess.run(cmd, cwd=cwd, env=clean_env(), capture_output=True, text=True, timeout=timeout)
     if proc.returncode != 0:
         tail = (proc.stderr or proc.stdout or "")[-1500:]
         raise RuntimeError(f"{label} failed (exit {proc.returncode}): {tail}")

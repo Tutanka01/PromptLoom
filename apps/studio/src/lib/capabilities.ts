@@ -142,7 +142,7 @@ const FALLBACK_CAPS: EffectiveCaps = {
     productionMode: "technical",
     captionMode: "off",
     qualityProfile: "standard",
-    renderEngine: "manim",
+    renderEngine: "remotion",
     artDirection: "auto",
   },
 };

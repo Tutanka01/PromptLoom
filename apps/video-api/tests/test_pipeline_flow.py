@@ -169,3 +169,26 @@ def test_failing_review_raises_after_render_final(tmp_path: Path, monkeypatch) -
     assert "assemble_final" in steps
     assert steps[-1] == "visual_review"
     assert "verify_final" not in steps
+
+
+def test_visual_rhythm_measures_scene_and_cue_intervals(tmp_path) -> None:
+    import json as _json
+    from types import SimpleNamespace
+
+    from video_api.pipeline.production import _visual_rhythm
+
+    audio = tmp_path / "audio" / "en"
+    audio.mkdir(parents=True)
+    (audio / "durations.json").write_text(_json.dumps({"Scene1_AEN": 20.0, "Scene2_BEN": 40.0}))
+    blueprint = SimpleNamespace(scenes=[SimpleNamespace(key="Scene1_AEN"), SimpleNamespace(key="Scene2_BEN")])
+    # Scene 2 reveals items at 10 s and 20 s, then holds 20 s; one cue unresolved.
+    rhythm = _visual_rhythm(blueprint, tmp_path, {"Scene2_BEN": [0.25, None, 0.5]})
+    assert rhythm == {
+        "scenes": 2,
+        "scene_seconds_mean": 30.0,
+        "scene_seconds_max": 40.0,
+        "cues": 2,
+        "change_interval_seconds_mean": 15.0,
+        "change_interval_seconds_max": 20.0,
+    }
+    assert _visual_rhythm(blueprint, tmp_path / "missing", {}) is None

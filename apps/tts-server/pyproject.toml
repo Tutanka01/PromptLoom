@@ -13,18 +13,18 @@ dependencies = [
 # The heavy ML stack lives behind an extra so tests (fake engine) and tooling
 # never pull torch. The Docker image installs `--extra gpu`.
 gpu = [
-  "torch>=2.2",
-  "torchaudio>=2.2",
+  "torch>=2.2,<3",
+  "torchaudio>=2.2,<3",
   # torchaudio >= 2.9 delegates load/save to torchcodec, and the model's own
   # remote code (processing_moss_tts.py) calls torchaudio.load on the voice
   # reference. torchcodec uses the ffmpeg libs already in the image.
-  "torchcodec>=0.4",
-  "transformers>=4.46",
-  "accelerate>=0.33",
-  "huggingface-hub>=0.26",
-  "safetensors>=0.4",
-  "numpy>=1.26",
-  "soundfile>=0.12",
+  "torchcodec>=0.4,<1",
+  "transformers>=4.46,<5",
+  "accelerate>=0.33,<2",
+  "huggingface-hub>=0.26,<1",
+  "safetensors>=0.4,<1",
+  "numpy>=1.26,<3",
+  "soundfile>=0.12,<1",
 ]
 # One engine per image (Dockerfile build arg TTS_SERVER_ENGINE): the two
 # engines need incompatible transformers majors. flash-attn stays out on
@@ -33,7 +33,7 @@ gpu = [
 qwen3 = ["qwen-tts==0.1.1"]
 # The pinned MOSS remote code imports transformers 5 APIs
 # (transformers.initialization, PreTrainedConfig).
-moss = ["transformers>=5.0"]
+moss = ["transformers>=5.0,<6"]
 test = [
   "pytest>=8.3,<9",
   "httpx>=0.27,<1",

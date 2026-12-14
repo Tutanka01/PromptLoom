@@ -80,7 +80,7 @@ The blueprint composes these by `{component, props}`. Signatures: see
 | `AmbientBackground` | `accent` | **default background** — continuous motion, never freezes |
 | `MathFormula` | `tex, display, fontSize, color, delay, align` | **any LaTeX math**: calculus, linear algebra, physics, chemistry, stats, logic |
 | `Plot` | `fn` or `series[{fn\|points,label,color?,dash?,drawProgress?}]`, `xRange`, `yRange?` (omit → auto-fit), `markers[{x,y,label?,guides?,progress?}]`, `color, drawProgress, tangentAt, pointAt, areaTo, xLabel, yLabel` | **ANY x/y graph** (never hand-roll axes): derivatives/tangents, integrals/area, kinematics, distributions, supply/demand + equilibrium. Clipped plot area, numeric ticks, auto legend |
-| `CodeBlock` | `code, lang, fontSize, startAt, lineReveal, title, accent` | syntax-highlighted code revealed line by line (CS/algorithms) |
+| `CodeBlock` | `code, lang, fontSize, startAt, lineReveal, title, accent` | syntax-highlighted code revealed line by line (CS/algorithms); `lang` among c, cpp, bash, tsx, javascript, typescript, python, json, sql, rust, go, java, yaml (and their aliases), anything else is shown as plain text; the window stays dark in every theme |
 | `TextReveal` | `text, fontSize, color, delay, staggerDelay` | word-by-word heading reveal |
 | `TypewriterText` | `text, fontSize, color, speed, showCursor` | typing a command/expression |
 | `BlurReveal` | `text, fontSize, color, delay` | calm blur→sharp key statement / summary |
@@ -107,7 +107,6 @@ Positioning uses Manim-style coordinates mapped to pixels via `style/tokens`
 | `Caption` | `x, y, label, color, size, opacity, width` | one-line annotation |
 | `CrossMark` | `x, y, size, opacity` | red ✕ over a blocked/invalid path |
 | `Terminal` | `x, y, w, h, text, typed, opacity` | terminal prompt box (CS) |
-| `Background` | — | static dotted bg (prefer `AmbientBackground`) |
 
 ### Domain example components (one subject's pack, not the core)
 

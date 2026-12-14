@@ -132,11 +132,10 @@ class Settings:
         default_factory=lambda: int(os.getenv("VIDEO_API_MAX_REPAIR_ATTEMPTS", "2"))
     )
     fake_llm: bool = field(default_factory=lambda: _bool_env("VIDEO_API_FAKE_LLM", False))
-    # Rendering engine. "manim" (default) keeps the existing Python/Manim path.
-    # "remotion" switches materialize + render to the React/Remotion engine
-    # (data-driven component palette), reusing the same TTS, assemble and verify
-    # steps. This is the only switch needed to change engines.
-    render_engine: str = field(default_factory=lambda: os.getenv("VIDEO_API_RENDER_ENGINE", "manim").strip().lower())
+    # Rendering engine. "remotion" (default) renders the React/Remotion component
+    # palette; "manim" keeps the Python/Manim path, reusing the same TTS,
+    # assemble and verify steps. A request can still pick either one.
+    render_engine: str = field(default_factory=lambda: os.getenv("VIDEO_API_RENDER_ENGINE", "remotion").strip().lower())
     # Render speed knobs (no-GPU VM: Chrome composites on the CPU, so concurrency +
     # frame count are the real levers; the x264 encode is not the bottleneck).
     # - render_fps: Remotion output frame rate. 30 (default) halves the frames to

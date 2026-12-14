@@ -32,19 +32,30 @@ export function JobPage() {
         <Spinner />
       </div>
     );
-  if (query.isError || !query.data)
+  if (!query.data)
     return (
       <EmptyState
         title="Job introuvable"
         children={
           query.error instanceof ApiError && query.error.status === 401
             ? "Authentification requise — ajoute ta clé dans Réglages."
-            : "Ce job n'existe pas ou a été purgé."
+            : query.error instanceof ApiError && query.error.status === 404
+              ? "Ce job n'existe pas ou a été purgé."
+              : "API injoignable. Recharge la page pour réessayer."
         }
       />
     );
 
   const job = query.data;
+  // Data is kept across failed refetches: stay on the page, just flag it.
+  const pollStatus = query.error instanceof ApiError ? query.error.status : null;
+  const pollError = query.isError
+    ? pollStatus === 401
+      ? "Authentification requise — ajoute ta clé dans Réglages."
+      : pollStatus === 404
+        ? "Ce job n'existe plus (purgé ?)."
+        : "API injoignable, nouvelle tentative…"
+    : null;
   const active = isActive(job.status);
   const failed = isFailed(job.status);
   const completed = job.status === "completed";
@@ -67,6 +78,11 @@ export function JobPage() {
       <Link to="/" className="mb-5 inline-flex items-center gap-1.5 text-sm text-muted transition-colors hover:text-ink">
         <ArrowLeft className="size-4" /> Tableau de bord
       </Link>
+      {pollError && (
+        <p className="mb-4 flex items-center gap-1.5 text-sm text-danger">
+          <AlertTriangle className="size-4" /> {pollError}
+        </p>
+      )}
 
       <div className="mb-6 flex flex-wrap items-start justify-between gap-4">
         <div className="flex min-w-0 flex-col gap-2">

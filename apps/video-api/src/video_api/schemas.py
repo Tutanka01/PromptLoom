@@ -565,6 +565,9 @@ SubjectArea = Literal[
 
 Difficulty = Literal["intro", "intermediate", "advanced"]
 
+# 900 s (the longest target) at one scene every 12 s, the schema's fastest pace.
+MAX_SCENES = 75
+
 SceneLayout = Literal[
     "concept_map",
     "process_flow",
@@ -622,7 +625,7 @@ class VideoBlueprint(BaseModel):
         max_length=5,
     )
     style_notes: str = Field(min_length=10, max_length=700)
-    scenes: list[SceneSpec] = Field(min_length=3, max_length=14)
+    scenes: list[SceneSpec] = Field(min_length=3, max_length=MAX_SCENES)
 
     @field_validator("slug")
     @classmethod
@@ -651,10 +654,7 @@ class VideoBlueprint(BaseModel):
                 raise ValueError("scene keys must be ordered Scene1_..., Scene2_...")
         if len(set(actual)) != len(actual):
             raise ValueError("scene keys must be unique")
-        if self.target_duration_seconds >= 180 and len(self.scenes) < 8:
-            raise ValueError("3-5 minute videos need at least 8 scenes")
-        if self.target_duration_seconds <= 300 and len(self.scenes) > 12:
-            raise ValueError("3-5 minute videos should use at most 12 scenes")
+        _check_scene_count(self.target_duration_seconds, len(self.scenes), timing.MANIM_SCENE_CAP)
 
         planned_duration = sum(scene.duration_seconds for scene in self.scenes)
         lower = max(10, int(self.target_duration_seconds * 0.75))
@@ -678,6 +678,23 @@ class VideoBlueprint(BaseModel):
                 f"about {needed_words} words across all scenes; blueprint has {have_words})"
             )
         return self
+
+
+def _check_scene_count(target_duration_seconds: int, count: int, cap: tuple[int, int] | None = None) -> None:
+    low, high = (
+        timing.manim_scene_range(target_duration_seconds, accepted=True)
+        if cap
+        else timing.accepted_scene_count_range(target_duration_seconds)
+    )
+    if count < low:
+        raise ValueError(
+            f"a {target_duration_seconds}s video needs at least {low} scenes "
+            f"(one every 30 s at most); blueprint has {count}"
+        )
+    if count > high:
+        raise ValueError(
+            f"a {target_duration_seconds}s video should use at most {high} scenes; blueprint has {count}"
+        )
 
 
 def _short_label(text: str, limit: int = 40) -> str:
@@ -783,7 +800,7 @@ class RemotionScene(BaseModel):
     # Spoken narration for this scene. Exposed downstream as `.text` so the
     # shared segments/TTS code can treat Manim and Remotion scenes uniformly.
     narration: str = Field(min_length=30, max_length=1600)
-    duration_seconds: int = Field(default=30, ge=8, le=90)
+    duration_seconds: int = Field(default=30, ge=8, le=timing.MAX_SCENE_SECONDS)
     component: RemotionComponent = "BulletScene"
     props: dict[str, Any] = Field(default_factory=dict)
     # Narration anchors, one per visual item in display order. Optional: empty
@@ -834,7 +851,7 @@ class RemotionBlueprint(BaseModel):
     # picks one to suit the subject/tone; "default" keeps the original look.
     # Unknown/invalid values are clamped to "default" in remotion_blueprint.py.
     art_direction: RemotionArtDirection = "default"
-    scenes: list[RemotionScene] = Field(min_length=3, max_length=14)
+    scenes: list[RemotionScene] = Field(min_length=3, max_length=MAX_SCENES)
     # Quality degradations recorded during generation (placeholder props that
     # survived targeted retries, dropped anchors, ...). Empty on a clean
     # blueprint; surfaced under `quality` in report.json so a "completed" job
@@ -868,10 +885,7 @@ class RemotionBlueprint(BaseModel):
                 raise ValueError("scene keys must be ordered Scene1_..., Scene2_...")
         if len(set(actual)) != len(actual):
             raise ValueError("scene keys must be unique")
-        if self.target_duration_seconds >= 180 and len(self.scenes) < 8:
-            raise ValueError("3-5 minute videos need at least 8 scenes")
-        if self.target_duration_seconds <= 300 and len(self.scenes) > 12:
-            raise ValueError("3-5 minute videos should use at most 12 scenes")
+        _check_scene_count(self.target_duration_seconds, len(self.scenes))
 
         planned_duration = sum(scene.duration_seconds for scene in self.scenes)
         lower = max(10, int(self.target_duration_seconds * 0.75))

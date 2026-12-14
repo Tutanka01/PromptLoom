@@ -2,12 +2,26 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from sqlalchemy import Boolean, DateTime, Integer, String, Text
+from sqlalchemy import Boolean, DateTime, Integer, String, Text, or_
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
 def utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+# Single definition of "terminal": no worker will touch the job again.
+_TERMINAL_EXACT = ("completed", "cancelled")
+_TERMINAL_PREFIX = "failed"
+
+
+def is_terminal(status: str) -> bool:
+    return status in _TERMINAL_EXACT or status.startswith(_TERMINAL_PREFIX)
+
+
+def terminal_clause(status_column):
+    """SQL counterpart of is_terminal for a status column."""
+    return or_(status_column.in_(_TERMINAL_EXACT), status_column.like(f"{_TERMINAL_PREFIX}%"))
 
 
 class Base(DeclarativeBase):

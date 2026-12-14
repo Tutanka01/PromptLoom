@@ -346,3 +346,46 @@ def test_main_repeats_every_failed_scene_on_the_last_lines(tmp_path: Path, monke
     assert code == 1
     stderr_lines = capsys.readouterr().err.strip().splitlines()
     assert stderr_lines[-2:] == ["render.failed scene=BoomAEN", "render.failed scene=BoomBEN"]
+
+
+def test_generated_code_subprocesses_get_no_secrets(monkeypatch, tmp_path) -> None:
+    import subprocess
+
+    import video_api.pipeline.validate as validate_module
+    from video_api.pipeline import manim_render
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-fake")
+    monkeypatch.setenv("VIDEO_API_TTS_API_KEY", "tts-fake")
+    monkeypatch.setenv("VIDEO_API_DATABASE_URL", "postgres://u:p@db/x")
+    monkeypatch.setenv("VIDEO_API_REDIS_URL", "redis://r")
+    monkeypatch.setenv("PATH_SENTINEL_OK", "kept")
+    seen: list[dict] = []
+
+    class _Proc:
+        returncode = 0
+        stdout = stderr = ""
+
+        def wait(self):
+            return 0
+
+    def fake_popen(*args, **kwargs):
+        seen.append(kwargs["env"])
+        return _Proc()
+
+    def fake_run(*args, **kwargs):
+        seen.append(kwargs["env"])
+        return _Proc()
+
+    monkeypatch.setattr(manim_render.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(validate_module.subprocess, "run", fake_run)
+    monkeypatch.setattr(validate_module, "manim_namespace", lambda: {"x"})
+    try:
+        manim_render._render_scene(tmp_path, "m", "S", "ql", "", ["manim"], tmp_path / "log", tmp_path / "out.mp4")
+    except Exception:
+        pass  # the stub renders nothing; only the env passed to Popen matters
+    validate_module.smoke_render_scene(tmp_path, "S", "pass", 5)
+
+    assert len(seen) == 2
+    for env in seen:
+        assert env["PATH_SENTINEL_OK"] == "kept"
+        assert not {"OPENAI_API_KEY", "VIDEO_API_TTS_API_KEY", "VIDEO_API_DATABASE_URL", "VIDEO_API_REDIS_URL"} & env.keys()

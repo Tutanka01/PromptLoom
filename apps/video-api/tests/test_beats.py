@@ -143,3 +143,44 @@ def test_resolve_cues_scene_without_beats_is_skipped(tmp_path: Path) -> None:
     assert resolve_cues(tmp_path, blueprint) == {}
     scene_map = json.loads((tmp_path / "scenes_map.json").read_text(encoding="utf-8"))
     assert "cues" not in scene_map["scenes"][0]["props"]
+
+
+def test_anchor_position_by_word_and_for_non_latin_scripts() -> None:
+    from video_api.pipeline.beats import anchor_in_text, anchor_position
+
+    assert anchor_position("one two three four five six", "five six") == 4 / 6
+    arabic = "استدعاء النظام هو باب النواة. لا يمكن للبرنامج لمس القرص مباشرة."
+    assert anchor_in_text(arabic, "باب النواة")
+    assert anchor_position(arabic, "لمس القرص") > 0.5
+    assert not anchor_in_text(arabic, "جملة غير موجودة")
+
+
+def test_anchor_position_normalises_arabic_and_respects_word_boundaries() -> None:
+    from video_api.pipeline.beats import anchor_position
+
+    text = "تبدأ العملية عندما يرسل العميل طلب الاتصال، ثم يرد الخادم بالموافقة."
+    plain = anchor_position(text, "يرد الخادم")
+    assert plain is not None and plain > 0.3
+    assert anchor_position(text, "يَرُدُّ الخادم") == plain  # harakat
+    assert anchor_position(text.replace("الخادم", "الخــادم"), "يرد الخادم") == plain  # tatweel
+    assert anchor_position(text.replace("الخادم", "ﺍﻟﺨﺎﺩﻡ"), "يرد الخادم") == plain  # presentation forms
+    assert anchor_position(text, "ملي") is None  # inside "العملية", not a word
+    # Latin words inside Arabic text go through the Arabic search, not position 0.
+    mixed = "في البداية نشرح الشبكة ثم في النهاية نذكر بروتوكول TCP بالتفصيل"
+    assert anchor_position(mixed, "بروتوكول TCP") > 0.5
+    assert anchor_position("في البداية كان كل شيء مختلفا وفي عام 1991 ظهر لينكس", "عام 1991") > 0.5
+    # Unspaced scripts match by character; NFKC folds the full-width comma.
+    assert anchor_position("内核首先检查页表，然后处理缺页异常。", "页表,然后") is not None
+
+
+def test_resolve_cues_skips_non_latin_narration(tmp_path: Path) -> None:
+    # The aligner keeps only "tcp" from this narration; its time is meaningless.
+    _setup_video_dir(
+        tmp_path,
+        alignment={"S1": {"words": _words("tcp")}},
+        durations={"S1": 10.0},
+        scenes=[{"key": "S1", "component": "BulletScene", "props": {}}],
+    )
+    scene = _scene("S1", ["بروتوكول TCP", "يرد الخادم"])
+    scene.narration = "في البداية نشرح بروتوكول TCP ثم يرد الخادم"
+    assert resolve_cues(tmp_path, SimpleNamespace(scenes=[scene])) == {}

@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import json
+import os
+import time
 import wave
 from pathlib import Path
 
@@ -242,3 +245,119 @@ def test_non_consistent_job_preflights_all_no_reference_hits(tmp_path: Path) -> 
     assert job.status == "completed"
     assert all(segment.cached for segment in job.segments)
     assert jobs.queue_depth() == 0
+
+
+def _wait_terminal(jobs: JobStore, job_id: str):
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        job = jobs.get(job_id)
+        if job.status in {"completed", "failed"}:
+            return job
+        time.sleep(0.02)
+    raise AssertionError("job never finished")
+
+
+def test_engine_failure_fails_the_job_and_its_remaining_segments(tmp_path: Path) -> None:
+    _settings, engine, _cache, jobs = _store(tmp_path)
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("cuda out of memory")
+
+    engine.synthesize_batch = boom
+    jobs.start()
+    try:
+        job = jobs.create(
+            language="en",
+            consistent_voice=False,
+            segments=[("A", "First."), ("B", "Second.")],
+            reference_bytes=None,
+        )
+        job = _wait_terminal(jobs, job.id)
+    finally:
+        jobs.stop()
+    assert job.status == "failed"
+    assert "cuda out of memory" in job.error
+    assert [s.status for s in job.segments] == ["failed", "failed"]
+
+
+def test_worker_survives_a_persist_failure_while_failing_a_job(tmp_path: Path) -> None:
+    _settings, engine, _cache, jobs = _store(tmp_path)
+    engine.synthesize_batch = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom"))
+    real_persist = jobs._persist
+
+    def disk_full(job):
+        if job.status == "failed":
+            raise OSError("No space left on device")
+        real_persist(job)
+
+    jobs._persist = disk_full
+    jobs.start()
+    try:
+        first = jobs.create(
+            language="en", consistent_voice=False, segments=[("A", "One.")], reference_bytes=None
+        )
+        _wait_for_status(first, "failed")
+        engine.synthesize_batch = lambda texts, lang, ref, outs, rt="": [
+            _write_wav(p) for p in outs
+        ]
+        second = jobs.create(
+            language="en", consistent_voice=False, segments=[("B", "Two.")], reference_bytes=None
+        )
+        assert _wait_terminal(jobs, second.id).status == "completed"
+    finally:
+        jobs.stop()
+
+
+def _wait_for_status(job, status: str) -> None:
+    deadline = time.monotonic() + 10
+    while job.status != status:
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
+
+
+def test_recover_interrupted_marks_running_jobs_failed(tmp_path: Path) -> None:
+    settings, _engine, _cache, jobs = _store(tmp_path)
+    job_dir = settings.jobs_dir / "abc123"
+    job_dir.mkdir(parents=True)
+    (job_dir / "job.json").write_text(
+        json.dumps(
+            {
+                "id": "abc123",
+                "language": "en",
+                "consistent_voice": True,
+                "model_id": "m",
+                "created_at": time.time(),
+                "status": "running",
+                "segments": [{"key": "A", "text": "t", "status": "running"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    jobs._recover_interrupted()
+    job = jobs.get("abc123")
+    assert job.status == "failed"
+    assert job.error == "interrupted by server restart"
+    assert json.loads((job_dir / "job.json").read_text())["status"] == "failed"
+
+
+def test_sweep_removes_expired_jobs_and_old_cache_files(tmp_path: Path) -> None:
+    settings, _engine, cache, jobs = _store(tmp_path)
+    old = time.time() - 40 * 86400
+    old_job = jobs.create(
+        language="en", consistent_voice=False, segments=[("A", "x")], reference_bytes=None
+    )
+    old_job.status, old_job.finished_at = "completed", time.time() - 100 * 3600
+    fresh_job = jobs.create(
+        language="en", consistent_voice=False, segments=[("A", "y")], reference_bytes=None
+    )
+    fresh_job.status, fresh_job.finished_at = "completed", time.time()
+    stale = cache.root / "stale.wav"
+    recent = cache.root / "recent.wav"
+    _write_wav(stale)
+    _write_wav(recent)
+    os.utime(stale, (old, old))
+
+    assert jobs.sweep() == {"jobs": 1, "cache": 1}
+    assert jobs.get(old_job.id) is None
+    assert jobs.get(fresh_job.id) is not None
+    assert not stale.exists() and recent.exists()

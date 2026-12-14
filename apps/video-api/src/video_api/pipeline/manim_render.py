@@ -26,6 +26,21 @@ from pathlib import Path
 from typing import Callable
 
 QUALITIES = ("ql", "qm", "qh", "qp", "qk")
+
+_SECRET_NAME_PARTS = ("KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "DATABASE_URL", "REDIS_URL", "BROKER_URL")
+
+
+def clean_env() -> dict[str, str]:
+    """Environment for processes that run LLM-generated code: no secrets.
+
+    Filters by name rather than allow-listing, since Manim needs PATH, HOME,
+    LaTeX and font variables that vary per image.
+    """
+    return {
+        name: value
+        for name, value in os.environ.items()
+        if not any(part in name.upper() for part in _SECRET_NAME_PARTS)
+    }
 CACHE_VERSION = "1"
 
 # The renderer fails one scene at a time and names it. The worker reads these
@@ -198,6 +213,7 @@ def _render_scene(
         proc = subprocess.Popen(
             [*manim, f"-{quality}", *(["--fps", fps] if fps else []), "--media_dir", str(media_dir), module, key],
             cwd=cwd,
+            env=clean_env(),
             stdout=log,
             stderr=subprocess.STDOUT,
             text=True,

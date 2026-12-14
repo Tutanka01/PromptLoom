@@ -43,8 +43,10 @@ docker compose up studio        # http://localhost:3000 (STUDIO_PORT pour change
 
 Si l'API exige une clé (`VIDEO_API_KEYS` défini côté serveur), saisis-la dans
 **Réglages** (en haut à droite). Elle est stockée en `localStorage` et envoyée en
-en-tête `X-API-Key`. Les téléchargements (MP4, sous-titres, snapshots) passent par
-un `fetch` authentifié + blob, car une balise native ne peut pas porter ce header.
+en-tête `X-API-Key`. Les téléchargements (sous-titres, snapshots) et la lecture du MP4 avec une clé
+passent par un `fetch` authentifié + blob, car une balise native ne peut pas
+porter ce header ; sans clé, le lecteur lit l'URL de téléchargement directement
+(lecture progressive).
 
 ## Architecture
 

@@ -159,10 +159,14 @@ x ∈ [-6.8, 6.8], y ∈ [-3.8, 3.8].
 
 ## Safety (violating these fails the scene)
 
-- No `import` statements except (already-available) `numpy`, `math`, `json`, `pathlib`,
+- No `import` statements except (already-available) `numpy`, `math`, `json`,
   `collections`, `itertools`, `functools`. Everything from `manim` and the style helpers is
-  already imported — do not import them.
-- Never use `open()`, `eval()`, `exec()`, `__import__()`, `compile()`, `input()`.
+  already imported — do not import them. `pathlib` is NOT allowed, and the name `Path` is rejected.
+- Never use `open()`, `eval()`, `exec()`, `__import__()`, `compile()`, `input()`, `getattr()`,
+  `setattr()`, `delattr()`, `globals()`, `locals()`, `vars()`, never use the template's
+  `ROOT`, `DURATIONS_FILE`, `SEGMENTS_FILE`, `load_json`, never use file I/O methods
+  (`read_text`, `write_text`, `open`, `glob`, `load`, `save`, ...), `file_name=`,
+  `ImageMobject`/`SVGMobject`, and never touch a dunder attribute or name (`__class__`, `__dict__`, `__builtins__`, `__subclasses__`, ...).
 - Never touch `os`, `sys`, `subprocess`, `socket`, `requests`, `shutil`, `ctypes`, `pickle`.
 - No file, network, or system access of any kind. Only build and animate Mobjects.
 - **Use ONLY real Manim Community classes and the helpers listed above. Never invent a

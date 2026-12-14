@@ -82,25 +82,17 @@ def test_fake_engine_builds_an_immutable_complete_profile(tmp_path) -> None:
     assert engine.synthesis_profile()["model"]["revision"] == DEFAULT_MODEL_REVISION
 
 
-def test_missing_or_mutable_image_identity_is_isolated_per_boot(tmp_path) -> None:
-    missing_a = FakeEngine(Settings(fake_engine=True, data_dir=tmp_path / "a"))
-    missing_b = FakeEngine(Settings(fake_engine=True, data_dir=tmp_path / "b"))
-    mutable = FakeEngine(
-        Settings(
-            fake_engine=True,
-            data_dir=tmp_path / "c",
-            image_digest="registry/tts:latest",
-        )
-    )
-    for engine in (missing_a, missing_b, mutable):
+def test_missing_or_mutable_image_identity_is_stable_across_restarts(tmp_path) -> None:
+    def identity(digest: str, name: str) -> str:
+        engine = FakeEngine(Settings(fake_engine=True, data_dir=tmp_path / name, image_digest=digest))
         engine._load_safely()
+        return engine.synthesis_profile()["image_digest"]
 
-    identities = {
-        engine.synthesis_profile()["image_digest"]
-        for engine in (missing_a, missing_b, mutable)
-    }
-    assert len(identities) == 3
-    assert all(identity.startswith("boot-sha256:") for identity in identities)
+    assert identity("", "a") == identity("", "b")
+    assert identity("registry/tts:latest", "c") == identity("registry/tts:latest", "d")
+    # A different tag is still a different image identity.
+    assert identity("registry/tts:latest", "e") != identity("", "f")
+    assert identity("", "g").startswith("unpinned-sha256:")
 
 
 def test_fake_and_moss_profiles_cannot_share_an_engine_profile(tmp_path) -> None:

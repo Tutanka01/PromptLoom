@@ -292,3 +292,9 @@ def test_traversal_filenames_are_rejected(client: TestClient) -> None:
     _wait_for_job(client, job_id)
     assert client.get(f"/v1/jobs/{job_id}/audio/job.json", headers=AUTH).status_code == 404
     assert client.get(f"/v1/jobs/{job_id}/audio/..%2Fjob.json", headers=AUTH).status_code == 404
+
+
+def test_reserved_reference_key_is_rejected(client: TestClient) -> None:
+    for key in ("reference", "Reference", "REFERENCE"):
+        payload = _batch_payload(segments=[{"key": key, "text": "a"}])
+        assert client.post("/v1/tts/batch", json=payload, headers=AUTH).status_code == 422

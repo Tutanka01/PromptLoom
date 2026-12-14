@@ -45,11 +45,12 @@ uniquement dans ce composant.
 
 Services lances :
 
-- `api`: serveur HTTP sur `http://localhost:8080`.
+- `api`: serveur HTTP sur `http://localhost:8080` (loopback seulement ;
+  `VIDEO_API_BIND=0.0.0.0` ouvre au reseau, avec `VIDEO_API_KEYS`).
 - `worker`: worker Celery qui execute les jobs.
 - `redis`: broker de queue.
 - `postgres`: base de metadonnees.
-- `studio`: interface web sur `http://localhost:3000`.
+- `studio`: interface web sur `http://localhost:3000` (loopback seulement ; `STUDIO_BIND`).
 - `tts`: serveur vocal Qwen3-TTS (voix par defaut), sur CPU sans GPU NVIDIA ;
   il telecharge ~4,5 Go de poids au premier job (voir `docs/operations.md`).
 
@@ -70,8 +71,12 @@ Reponse attendue :
 ```bash
 curl -X POST http://localhost:8080/v1/videos \
   -H 'Content-Type: application/json' \
-  -d '{"prompt":"Make a short video explaining derivatives intuitively","theme":"math"}'
+  -d '{"prompt":"Make a short video explaining derivatives intuitively","theme":"math","quality_profile":"draft"}'
 ```
+
+Sans `quality_profile`, le job part en `standard` : voix Qwen3, des heures sur un
+Mac sans GPU. `draft` (voix Kokoro) convient a une premiere video. Le parcours
+complet depuis le clone est dans [`docs/FIRST_VIDEO.md`](../../../docs/FIRST_VIDEO.md).
 
 Pour demander une video dans une autre langue, ajoute `language` :
 

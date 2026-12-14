@@ -125,8 +125,10 @@ apps/tts-server/src/      API, moteurs Qwen3/MOSS, cache et file
 - Le matérialiseur Manim copie encore `generate_voice_en.py` depuis la vidéo
   syscall historique. Ne déplace pas cette référence sans extraire et tester la
   ressource dans `video-api`.
-- L'API est ouverte si `VIDEO_API_KEYS` est vide. Ne recommande pas une exposition
+- L'API est ouverte si `VIDEO_API_KEYS` est vide ; le compose la lie à `127.0.0.1`
+  (`VIDEO_API_BIND`, `STUDIO_BIND` pour ouvrir). Ne recommande pas une exposition
   réseau sans authentification.
+- Moteur de rendu par défaut du compose : Remotion ; Manim sur demande.
 - `docker compose down -v` supprime les jobs et la base locale.
 
 ## Méthode de travail et validations

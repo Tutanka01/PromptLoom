@@ -22,8 +22,8 @@ Return ONLY a single valid JSON object. No prose, no markdown, no code fences.
 The JSON must describe a complete 3-5 minute video blueprint by default.
 Every scene must have a key like Scene1_HookEN, Scene2_CoreIdeaEN.
 Scene keys keep the EN suffix for renderer compatibility even when the spoken language is not English.
-For a 3-5 minute target, produce 8 to 12 scenes with enough narration to actually fill the duration.
-For a short target (under 90 seconds), use only 3 to 5 brief scenes and keep the narration tight; never pad a short video to reach a longer format.
+Use the scene count given in duration_policy with enough narration to actually fill the duration.
+For a short target, keep the narration tight; never pad a short video to reach a longer format.
 Each scene must include duration_seconds, one approved visual primitive, narration text, and 5 to 7 concrete beats unless the scene is very short.
 Each beat has: at (a ratio), text_hint (the spoken idea), visual_action (an instruction to the renderer), and label.
 label is the SHORT on-screen text that will literally be drawn on a card (<= 40 chars, no trailing period, e.g. "average rate", "let h approach 0"). Never put an instruction like "Reveal the card" in label.
@@ -449,10 +449,15 @@ def fake_blueprint(
     theme: str | None = None,
     target_duration_seconds: int | None = None,
 ) -> VideoBlueprint:
-    safe_theme = theme or "general-stem"
     target = int(target_duration_seconds or 240)
+    return VideoBlueprint(**fake_blueprint_fields(prompt, theme, target, timing.manim_scene_range(target)[0]))
+
+
+def fake_blueprint_fields(prompt: str, theme: str | None, target: int, min_scenes: int) -> dict[str, Any]:
+    """Deterministic blueprint fields with at least *min_scenes* scenes; shared
+    by the Manim and Remotion fakes, whose scene-count bounds differ."""
+    safe_theme = theme or "general-stem"
     title = "Prompt To Academic Video"
-    scene_duration = max(24, round(target / 8))
     academic_scene_data = [
         (
             "Scene1_HookEN",
@@ -567,38 +572,44 @@ def fake_blueprint(
             ],
         ),
     ]
-    scenes = [
-        SceneSpec(
-            key=key,
-            title=scene_title,
-            duration_seconds=scene_duration,
-            layout=layout,
-            visual_intent=visual_intent,
-            text=text,
-            beats=[
-                BeatSpec(key=beat_key, at=at, text_hint=text_hint, visual_action=visual_action)
-                for beat_key, at, text_hint, visual_action in beats
-            ],
+    # Long targets need more scenes than the 8 curated ones: cycle through them.
+    scene_count = max(len(academic_scene_data), min_scenes)
+    scene_duration = max(24, round(target / scene_count))
+    scenes = []
+    for index in range(scene_count):
+        key, scene_title, layout, visual_intent, text, beats = academic_scene_data[index % len(academic_scene_data)]
+        scenes.append(
+            SceneSpec(
+                key=f"Scene{index + 1}_{key.split('_', 1)[1]}",
+                title=scene_title,
+                duration_seconds=scene_duration,
+                layout=layout,
+                visual_intent=visual_intent,
+                text=text,
+                beats=[
+                    BeatSpec(key=beat_key, at=at, text_hint=text_hint, visual_action=visual_action)
+                    for beat_key, at, text_hint, visual_action in beats
+                ],
+            )
         )
-        for key, scene_title, layout, visual_intent, text, beats in academic_scene_data
-    ]
     required_words = timing.required_total_words(target)
     if target < 180:
-        # Short video: keep just enough scenes (>= 3) to cover the narration
-        # budget, then size each scene's planned duration to the target window.
+        # Short video: keep just enough scenes to cover the narration budget,
+        # then size each scene's planned duration to the target window.
         kept: list[SceneSpec] = []
         words = 0
         for scene in scenes:
             kept.append(scene)
             words += timing.word_count(scene.text)
-            if len(kept) >= 3 and words >= required_words:
+            if len(kept) >= min_scenes and words >= required_words:
                 break
         scenes = kept
-        short_duration = min(75, max(15, round(target / len(scenes))))
+        short_duration = min(timing.MAX_SCENE_SECONDS, max(8, round(target / len(scenes))))
         for scene in scenes:
             scene.duration_seconds = short_duration
-    _ensure_fake_narration_budget(scenes, required_words)
-    return VideoBlueprint(
+    # The schema sums per-scene rounded seconds: up to 0.5 s (~1.3 words) lost per scene.
+    _ensure_fake_narration_budget(scenes, required_words + 2 * len(scenes))
+    return dict(
         title=title,
         theme=safe_theme,
         slug="prompt-to-academic-video",
@@ -638,12 +649,120 @@ def _rescale_outline_durations(outline_scenes: list[dict], target: int) -> None:
         return
     factor = target / planned
     for sc in outline_scenes:
-        sc["duration_seconds"] = max(8, min(90, round(sc["duration_seconds"] * factor)))
+        sc["duration_seconds"] = max(8, min(timing.MAX_SCENE_SECONDS, round(sc["duration_seconds"] * factor)))
+
+
+_TRANSLATED_HEADER = ("title", "audience", "teaching_goal", "learning_objectives")
+
+# A repair hint can carry a whole render log; it is sent with every scene call.
+REPAIR_ERROR_CHARS = 2000
+_SCENE_KEY_RE = re.compile(r"Scene\d+_[A-Za-z0-9]+EN")
+
+
+def _translated_text(scene: dict, candidate: dict, fields: tuple[str, ...]) -> None:
+    for field in fields:
+        value = candidate.get(field)
+        if isinstance(value, str) and value.strip():
+            scene[field] = value
+
+
+def _merge_manim_translation(original: dict, candidate: Any) -> tuple[dict, list[str], list[str]]:
+    """Translated text on the master's structure (keys, layout, durations, beat ratios)."""
+    key = original.get("key")
+    if not isinstance(candidate, dict) or not str(candidate.get("text") or "").strip():
+        return original, [f"{key}: return the scene with its translated text"], []
+    scene = dict(original)
+    _translated_text(scene, candidate, ("title", "text", "visual_intent"))
+    beats, original_beats = candidate.get("beats"), original.get("beats") or []
+    if not isinstance(beats, list) or len(beats) != len(original_beats):
+        return scene, [f"{key}: keep exactly {len(original_beats)} beats"], []
+    scene["beats"] = []
+    for original_beat, beat in zip(original_beats, beats):
+        merged = dict(original_beat)
+        if isinstance(beat, dict):
+            _translated_text(merged, beat, ("text_hint", "label"))
+        scene["beats"].append(merged)
+    return scene, [], []
+
+
+# On-screen text a translation may replace. Everything else (code, commands,
+# ids and edge ends, figure_id, numbers, formulas, icons, colours) stays the master's.
+_TRANSLATABLE_PROP_KEYS = frozenset({
+    "title", "subtitle", "heading", "label", "sub", "text", "caption", "quote", "author", "credit",
+    "detail", "figureLabel", "codeTitle", "bullets", "items", "name", "unit", "xLabel", "yLabel",
+    "statement", "summary", "note", "description", "question", "answer",
+})
+
+
+def _translated_props(master: Any, candidate: Any, key: str = "") -> Any:
+    """The master's props with only translatable strings taken from *candidate*."""
+    if isinstance(master, dict):
+        if not isinstance(candidate, dict):
+            return master
+        return {k: _translated_props(v, candidate.get(k), k) for k, v in master.items()}
+    if isinstance(master, list):
+        if not isinstance(candidate, list) or len(candidate) != len(master):
+            return master
+        return [_translated_props(m, c, key) for m, c in zip(master, candidate)]
+    if isinstance(master, str) and key in _TRANSLATABLE_PROP_KEYS and isinstance(candidate, str) and candidate.strip():
+        return candidate
+    return master
+
+
+def _merge_remotion_translation(original: dict, candidate: Any) -> tuple[dict, list[str], list[str]]:
+    """Translated narration, props and anchors on the master's structure: same
+    component, item count and beat count; anchors verbatim in the narration."""
+    from video_api.pipeline.beats import anchor_in_text
+    from video_api.pipeline.remotion_blueprint import _items_count
+
+    key = original.get("key")
+    if not isinstance(candidate, dict) or not str(candidate.get("narration") or "").strip():
+        return original, [f"{key}: return the scene with its translated narration"], []
+    scene = dict(original)
+    _translated_text(scene, candidate, ("title", "narration", "visual_intent"))
+    hard: list[str] = []
+    component, props = original.get("component"), candidate.get("props")
+    if isinstance(props, dict) and _items_count(component, props) == _items_count(component, original.get("props") or {}):
+        scene["props"] = _translated_props(original.get("props") or {}, props)
+    else:
+        hard.append(f"{key}: keep the same props keys and the same number of items")
+    beats, original_beats = candidate.get("beats"), original.get("beats") or []
+    if not isinstance(beats, list) or len(beats) != len(original_beats):
+        return scene, hard + [f"{key}: keep exactly {len(original_beats)} beats"], []
+    scene["beats"] = [
+        {**original_beat, "anchor": str(beat.get("anchor") if isinstance(beat, dict) else beat)}
+        for original_beat, beat in zip(original_beats, beats)
+    ]
+    soft = [
+        f"{key}: anchor {beat['anchor']!r} is not copied verbatim from the translated narration"
+        for beat in scene["beats"]
+        if not anchor_in_text(scene["narration"], beat["anchor"])
+    ]
+    return scene, hard, soft
+
+
+class LLMConfigurationError(RuntimeError):
+    """The provider refused the request itself (key, permission, unknown model
+    or URL): no repair attempt can succeed, so the job fails at once."""
+
+
+class LLMCallBudgetExceeded(LLMConfigurationError):
+    """The job used up its LLM call budget: stop instead of looping on repairs.
+    A subclass of LLMConfigurationError so every except that lets a provider
+    refusal through lets this through too, and the job fails at once."""
+
+
+def llm_call_budget(target_duration_seconds: int) -> int:
+    """LLM calls one job may make: about 10 per planned scene (scene writes
+    and their retries, scene code, visual review, over the repair attempts)."""
+    return 10 * timing.scene_count_range(target_duration_seconds)[1] + 30
 
 
 class LLMClient:
     def __init__(self, settings: Settings):
         self.settings = settings
+        # Set per job by the pipeline (llm_call_budget); None means unlimited.
+        self.call_budget: int | None = None
 
     def _build_client(self) -> Any:
         from openai import OpenAI
@@ -674,19 +793,37 @@ class LLMClient:
         """*stage* is the llm_usage bucket this call is billed to. It is required
         because _complete is shared by every LLM step: hard-coding one label here
         used to bill blueprint repairs and batch translations as "blueprint"."""
+        if self.call_budget is not None:
+            used = llm_usage.snapshot()["calls"]
+            if used >= self.call_budget:
+                raise LLMCallBudgetExceeded(
+                    f"LLM call budget exhausted: {used} calls already made for this job "
+                    f"(limit {self.call_budget}, about 10 per planned scene); stopping instead of "
+                    "retrying further. Check the attempt_N_error.txt reports for the repeated failure."
+                )
         kwargs: dict[str, Any] = {}
         if json_mode and self.settings.llm_response_format == "json_object":
             kwargs["response_format"] = {"type": "json_object"}
         extra_body = self._extra_body()
         if extra_body:
             kwargs["extra_body"] = extra_body
-        response = client.chat.completions.create(
-            model=self.settings.openai_model,
-            temperature=temperature,
-            max_tokens=self.settings.llm_max_tokens,
-            messages=messages,
-            **kwargs,
-        )
+        try:
+            response = client.chat.completions.create(
+                model=self.settings.openai_model,
+                temperature=temperature,
+                max_tokens=self.settings.llm_max_tokens,
+                messages=messages,
+                **kwargs,
+            )
+        except Exception as exc:
+            status = getattr(exc, "status_code", None)
+            if status in (401, 403, 404):
+                raise LLMConfigurationError(
+                    f"The LLM provider refused the request (HTTP {status}: {exc}). Check "
+                    "OPENAI_API_KEY, OPENAI_BASE_URL and the model name "
+                    f"(OPENAI_MODEL={self.settings.openai_model}); a repair cannot fix this."
+                ) from exc
+            raise
         llm_usage.record(stage, self.settings.openai_model, response)
         content = response.choices[0].message.content or ""
         finish = response.choices[0].finish_reason
@@ -697,23 +834,25 @@ class LLMClient:
                 "set VIDEO_API_LLM_ENABLE_THINKING=0 or raise VIDEO_API_LLM_MAX_TOKENS."
             )
         if finish == "length":
-            # The JSON that follows is almost certainly truncated and will fail
-            # to parse — make the cause visible instead of a bare JSONDecodeError.
-            logger.warning(
-                "llm.response.truncated finish_reason=length response_chars=%d — "
-                "raise VIDEO_API_LLM_MAX_TOKENS (current %d)",
-                len(content),
-                self.settings.llm_max_tokens,
+            # A truncated JSON either fails to parse with a bare JSONDecodeError
+            # or, worse, parses a fragment: name the real cause instead.
+            raise ValueError(
+                f"LLM response truncated at VIDEO_API_LLM_MAX_TOKENS={self.settings.llm_max_tokens} "
+                f"(stage={stage}, {len(content)} chars received); raise the limit or shorten the request"
             )
         return content
 
-    def _duration_policy(self, target: int) -> dict[str, Any]:
+    def _duration_policy(self, target: int, scene_cap: tuple[int, int] | None = None) -> dict[str, Any]:
         """Concrete, numeric narration budget so the model writes enough spoken
         text to clear the final duration gate (verify_mp4) instead of a vague
         'fill the duration' instruction. Mirrors video_api.timing."""
         min_seconds = timing.minimum_final_duration(target, self.settings.default_min_duration_seconds)
         min_total_words = timing.required_total_words(target, self.settings.default_min_duration_seconds)
-        scene_count = 8 if target >= 180 else max(3, round(target / 30))
+        # scene_cap is Manim's single-call ceiling (timing.MANIM_SCENE_CAP) or None.
+        min_scenes, max_scenes = (
+            timing.manim_scene_range(target) if scene_cap else timing.scene_count_range(target)
+        )
+        scene_count = (min_scenes + max_scenes) // 2
         words_per_scene = max(40, round(min_total_words / scene_count))
         return {
             "target_seconds": target,
@@ -721,7 +860,16 @@ class LLMClient:
             "speaking_rate_wpm": timing.ESTIMATION_WPM,
             "min_total_narration_words": min_total_words,
             "min_words_per_scene": words_per_scene,
-            "for_180_to_300_second_targets": "Use 8 to 12 scenes, each around 20 to 40 seconds.",
+            "scene_count": {"min": min_scenes, "max": max_scenes},
+            "scenes": (
+                f"Use {min_scenes} to {max_scenes} scenes, about {round(target / scene_count)} seconds "
+                "of narration each. Split a long idea into consecutive scenes rather than holding one visual."
+                if scene_cap
+                else f"Use {min_scenes} to {max_scenes} scenes: a new scene every "
+                f"{timing.SCENE_SECONDS_SHORTEST} to {timing.SCENE_SECONDS_LONGEST} seconds of "
+                f"narration, none longer than {timing.MAX_SCENE_SECONDS} seconds. Split a long "
+                "idea into consecutive scenes rather than holding one visual."
+            ),
             "narration": (
                 f"The rendered video is rejected below {min_seconds}s. The spoken narration "
                 f"alone must total at least {min_total_words} words (counted across every "
@@ -773,7 +921,7 @@ class LLMClient:
             ),
             "target_duration_seconds": effective_target,
             "generation_guidelines": _load_generation_guidelines(self.settings),
-            "duration_policy": self._duration_policy(effective_target),
+            "duration_policy": self._duration_policy(effective_target, timing.MANIM_SCENE_CAP),
             "approved_visual_primitives": VISUAL_PRIMITIVES,
             "production_context": production_context or {},
             "research_context": research_context or {},
@@ -839,6 +987,109 @@ class LLMClient:
             return repaired
 
     # ----------------------------------------------------------- translation
+    def _scenes_per_call(self) -> int:
+        """Scenes one LLM answer can carry within VIDEO_API_LLM_MAX_TOKENS.
+
+        ~1200 output tokens per scene: a 45 s narration with props and anchors,
+        with headroom for scripts that tokenise 2-3x heavier than English."""
+        return max(1, self.settings.llm_max_tokens // 1200)
+
+    def _single_pass_fits(self, target: int) -> bool:
+        """Whether one call can write every scene a *target*-second video needs."""
+        return timing.scene_count_range(target)[0] <= self._scenes_per_call()
+
+    def _translate_in_groups(
+        self,
+        client: Any,
+        master: dict,
+        language: str,
+        instructions: dict[str, Any],
+        merge_scene: Any,
+    ) -> tuple[dict, list[str]]:
+        """Translate *master* a few scenes per call, the calls in parallel.
+
+        A whole 30-75 scene blueprint in one call overflows the output budget,
+        and a truncated answer would fail every secondary language. *merge_scene*
+        copies the structure from the master and returns (scene, hard errors,
+        soft errors): a hard error (scene or item or beat count changed) is
+        retried then fails the translation; a soft one (anchor not verbatim in
+        the translated narration) is retried then returned as a degradation.
+        Returns the master-shaped translated dict and those degradations.
+        """
+        target_language_name = language_name(language)
+        scenes = list(master.get("scenes") or [])
+        size = self._scenes_per_call()
+        groups = [scenes[i : i + size] for i in range(0, len(scenes), size)]
+        header = {key: master[key] for key in _TRANSLATED_HEADER if key in master}
+        attempts = self.settings.blueprint_scene_attempts
+
+        def translate_group(item: tuple[int, list[dict]]) -> tuple[dict, list[dict], list[str]]:
+            index, group = item
+            request: dict[str, Any] = {
+                "task": f"Translate this part of a video blueprint into {target_language_name}.",
+                "output_language": language,
+                "output_language_name": target_language_name,
+                **instructions,
+                "blueprint": {**(header if index == 0 else {}), "scenes": group},
+            }
+            errors: list[str] = []
+            for attempt in range(attempts):
+                if errors:
+                    request["previous_attempt_errors"] = errors
+                try:
+                    content = self._complete(
+                        client,
+                        [
+                            {"role": "system", "content": _translation_system_prompt(target_language_name)},
+                            {"role": "user", "content": json.dumps(request, ensure_ascii=True)},
+                        ],
+                        temperature=0.2,
+                        json_mode=True,
+                        stage="translate",
+                    )
+                    data = _extract_json_object(content)
+                except LLMConfigurationError:
+                    raise
+                except Exception as exc:
+                    errors = [f"translation call failed: {exc}"]
+                    continue
+                translated = data.get("scenes") if isinstance(data, dict) else None
+                if not isinstance(translated, list) or len(translated) != len(group):
+                    errors = [f"return exactly {len(group)} scenes, in the same order"]
+                    continue
+                merged: list[dict] = []
+                hard: list[str] = []
+                soft: list[str] = []
+                for original, candidate in zip(group, translated):
+                    scene, scene_hard, scene_soft = merge_scene(original, candidate)
+                    merged.append(scene)
+                    hard += scene_hard
+                    soft += scene_soft
+                errors = hard + soft
+                if not hard and (not soft or attempt == attempts - 1):
+                    return data, merged, soft
+                logger.warning(
+                    "llm.translate.group_invalid language=%s group=%d attempt=%d errors=%s",
+                    language, index, attempt, "; ".join(errors)[:300],
+                )
+            raise ValueError(
+                f"translation into {language} of scenes {group[0].get('key')}..{group[-1].get('key')} "
+                f"failed after {attempts} attempts: {'; '.join(errors)[:400]}"
+            )
+
+        with ThreadPoolExecutor(max_workers=self.settings.llm_parallel) as pool:
+            results = list(pool.map(translate_group, enumerate(groups)))
+        translated = dict(master)
+        if results:
+            first = results[0][0]
+            for key, value in header.items():
+                candidate = first.get(key)
+                if candidate and isinstance(candidate, type(value)):
+                    translated[key] = candidate
+        translated["scenes"] = [scene for _, merged, _ in results for scene in merged]
+        logger.info("llm.translate.groups language=%s scenes=%d groups=%d", language, len(scenes), len(groups))
+        return translated, [message for *_, soft in results for message in soft]
+
     def translate_blueprint(self, master: dict, language: str) -> VideoBlueprint:
         """Translate a validated master blueprint into *language*, preserving the
         whole structure (slug, scene keys, layouts, beat ratios, durations) and
@@ -847,7 +1098,6 @@ class LLMClient:
         objectives. Used by secondary jobs in a multi-language batch so every
         video shares identical content, only the spoken language differs."""
         language = normalize_language(language)
-        target_language_name = language_name(language)
         if self.settings.fake_llm:
             # No real translation offline: keep the master content verbatim so
             # the structure round-trips and the rest of the pipeline still runs.
@@ -862,42 +1112,26 @@ class LLMClient:
             "scenes[].title", "scenes[].text", "scenes[].visual_intent",
             "scenes[].beats[].text_hint", "scenes[].beats[].label",
         ]
-        content = self._complete(
+        data, _ = self._translate_in_groups(
             client,
-            [
-                {"role": "system", "content": _translation_system_prompt(target_language_name)},
-                {
-                    "role": "user",
-                    "content": json.dumps(
-                        {
-                            "task": f"Translate this video blueprint into {target_language_name}.",
-                            "output_language": language,
-                            "output_language_name": target_language_name,
-                            "translate_only_these_fields": translatable,
-                            "keep_unchanged": [
-                                "slug", "theme", "subject_area", "difficulty",
-                                "target_duration_seconds", "style_notes",
-                                "scenes[].key", "scenes[].layout",
-                                "scenes[].duration_seconds", "scenes[].beats[].key",
-                                "scenes[].beats[].at",
-                            ],
-                            "blueprint": master,
-                        },
-                        ensure_ascii=True,
-                    ),
-                },
-            ],
-            temperature=0.2,
-            json_mode=True,
-            stage="translate",
+            master,
+            language,
+            {
+                "translate_only_these_fields": translatable,
+                "keep_unchanged": [
+                    "scenes[].key", "scenes[].layout",
+                    "scenes[].duration_seconds", "scenes[].beats[].key",
+                    "scenes[].beats[].at",
+                ],
+            },
+            _merge_manim_translation,
         )
-        logger.info("llm.translate.done language=%s response_chars=%d", language, len(content))
-        data = _coerce_blueprint_shape(_extract_json_object(content))
+        logger.info("llm.translate.done language=%s scenes=%d", language, len(data["scenes"]))
         try:
             return VideoBlueprint.model_validate(data)
         except ValidationError as exc:
-            logger.warning("llm.translate.invalid language=%s errors=%s", language, exc)
-            return self.repair_blueprint(master.get("teaching_goal", ""), data, str(exc), language)
+            # A repair would re-plan different content; the caller retries the translation.
+            raise ValueError(f"translation into {language} failed validation: {exc}") from exc
 
     def translate_remotion_blueprint(self, master: dict, language: str) -> "RemotionBlueprint":
         """Remotion counterpart of translate_blueprint: translate narration, prop
@@ -906,7 +1140,6 @@ class LLMClient:
         from video_api.pipeline import remotion_blueprint as rb
 
         language = normalize_language(language)
-        target_language_name = language_name(language)
         target = int(master.get("target_duration_seconds") or self.settings.default_target_duration_seconds)
         if self.settings.fake_llm:
             logger.info("llm.fake_translate_remotion.start language=%s", language)
@@ -915,54 +1148,40 @@ class LLMClient:
             raise RuntimeError("OPENAI_API_KEY is required for translation unless VIDEO_API_FAKE_LLM=1")
 
         client = self._build_client()
-        content = self._complete(
+        data, unmatched_anchors = self._translate_in_groups(
             client,
-            [
-                {"role": "system", "content": _translation_system_prompt(target_language_name)},
-                {
-                    "role": "user",
-                    "content": json.dumps(
-                        {
-                            "task": f"Translate this Remotion video blueprint into {target_language_name}.",
-                            "output_language": language,
-                            "output_language_name": target_language_name,
-                            "translate_only_these_fields": [
-                                "title", "audience", "teaching_goal", "learning_objectives",
-                                "scenes[].title", "scenes[].narration", "scenes[].visual_intent",
-                                "scenes[].beats[].anchor",
-                                "every human-readable STRING value inside scenes[].props "
-                                "(headings, labels, captions, bullet text); keep prop KEYS, "
-                                "numbers, booleans, colours and code identifiers unchanged",
-                            ],
-                            "keep_unchanged": [
-                                "slug", "theme", "subject_area", "difficulty",
-                                "target_duration_seconds", "style_notes", "degradations",
-                                "scenes[].key", "scenes[].component",
-                                "scenes[].duration_seconds", "scenes[].transition",
-                            ],
-                            "anchor_rule": (
-                                "Each beat anchor must stay a verbatim short phrase copied from the "
-                                "TRANSLATED narration of the same scene, so it can be found in the audio."
-                            ),
-                            "blueprint": master,
-                        },
-                        ensure_ascii=True,
-                    ),
-                },
-            ],
-            temperature=0.2,
-            json_mode=True,
-            stage="translate",
+            master,
+            language,
+            {
+                "translate_only_these_fields": [
+                    "title", "audience", "teaching_goal", "learning_objectives",
+                    "scenes[].title", "scenes[].narration", "scenes[].visual_intent",
+                    "scenes[].beats[].anchor",
+                    "every human-readable STRING value inside scenes[].props "
+                    "(headings, labels, captions, bullet text); keep prop KEYS, "
+                    "numbers, booleans, colours, code, commands, ids, figure_id, "
+                    "formulas and icon names unchanged",
+                ],
+                "keep_unchanged": [
+                    "scenes[].key", "scenes[].component",
+                    "scenes[].duration_seconds", "scenes[].transition",
+                    "the number of items in every props list and the number of beats",
+                ],
+                "anchor_rule": (
+                    "Each beat anchor must stay a verbatim short phrase copied from the "
+                    "TRANSLATED narration of the same scene, so it can be found in the audio."
+                ),
+            },
+            _merge_remotion_translation,
         )
-        logger.info("llm.translate_remotion.done language=%s response_chars=%d", language, len(content))
-        data = rb.normalize_remotion_blueprint(_extract_json_object(content), target)
+        data["degradations"] = list(master.get("degradations") or []) + unmatched_anchors
+        logger.info("llm.translate_remotion.done language=%s scenes=%d", language, len(data["scenes"]))
+        data = rb.normalize_remotion_blueprint(data, target)
         try:
             return RemotionBlueprint.model_validate(data)
         except ValidationError as exc:
-            logger.warning("llm.translate_remotion.invalid language=%s errors=%s", language, exc)
-            return self.repair_remotion_blueprint(
-                master.get("teaching_goal", ""), data, str(exc), language, target_duration_seconds=target
-            )
+            # A repair would re-plan different content; the caller retries the translation.
+            raise ValueError(f"translation into {language} failed validation: {exc}") from exc
 
     def generate_remotion_blueprint(
         self,
@@ -1003,7 +1222,13 @@ class LLMClient:
                     production_context,
                     research_context,
                 )
+            except LLMConfigurationError:
+                raise
             except Exception as exc:
+                # A single call holding every scene would be truncated and hide
+                # the real error behind "response truncated".
+                if not self._single_pass_fits(effective_target):
+                    raise
                 logger.warning(
                     "llm.remotion.two_pass.failed error=%s — falling back to single-pass", exc
                 )
@@ -1089,6 +1314,7 @@ class LLMClient:
         target_language_name: str = "English",
         production_context: dict[str, Any] | None = None,
         research_context: dict[str, Any] | None = None,
+        repair_error: str | None = None,
     ) -> "RemotionBlueprint":
         """Outline pass (structure + pedagogy), then one focused call per scene.
 
@@ -1097,6 +1323,10 @@ class LLMClient:
         exist in the narration); failures get targeted retries. Only after
         retries does the lenient normalisation fill gaps, recorded as
         degradations in the blueprint.
+
+        With *repair_error* this is the repair of a blueprint that cannot be
+        kept: the error goes to the outline and every scene, and an invalid
+        result raises instead of starting another repair.
         """
         from video_api.pipeline import remotion_blueprint as rb
 
@@ -1120,26 +1350,49 @@ class LLMClient:
             "production_context": production_context or {},
             "research_context": research_context or {},
         }
-        content = self._complete(
-            client,
-            [
-                {"role": "system", "content": rb.REMOTION_OUTLINE_PROMPT},
-                {"role": "user", "content": json.dumps(outline_user, ensure_ascii=True)},
-            ],
-            temperature=self.settings.llm_temperature,
-            json_mode=True,
-            stage="blueprint_outline",
-        )
-        outline = _extract_json_object(content)
-        if not isinstance(outline, dict):
-            raise ValueError("outline pass did not return a JSON object")
-        outline_scenes = [s for s in (outline.get("scenes") or []) if isinstance(s, dict)]
-        if len(outline_scenes) < 3:
-            raise ValueError(f"outline pass returned {len(outline_scenes)} scenes (< 3)")
+        if repair_error:
+            outline_user["previous_version_rejected_because"] = repair_error[:REPAIR_ERROR_CHARS]
+        low, high = timing.accepted_scene_count_range(effective_target)
+        # The scene count is fixed here: one cheap outline retry beats a
+        # whole-blueprint repair once every scene has been written.
+        for attempt in range(2):
+            content = self._complete(
+                client,
+                [
+                    {"role": "system", "content": rb.REMOTION_OUTLINE_PROMPT},
+                    {"role": "user", "content": json.dumps(outline_user, ensure_ascii=True)},
+                ],
+                temperature=self.settings.llm_temperature,
+                json_mode=True,
+                stage="blueprint_outline",
+            )
+            outline = _extract_json_object(content)
+            if not isinstance(outline, dict):
+                raise ValueError("outline pass did not return a JSON object")
+            outline_scenes = [s for s in (outline.get("scenes") or []) if isinstance(s, dict)]
+            if low <= len(outline_scenes) <= high:
+                break
+            logger.warning(
+                "llm.remotion.outline.scene_count attempt=%d scenes=%d accepted=%d-%d",
+                attempt, len(outline_scenes), low, high,
+            )
+            outline_user["previous_attempt_error"] = (
+                f"the outline had {len(outline_scenes)} scenes, wrong for a {effective_target}s "
+                f"video. {outline_user['duration_policy']['scenes']}"
+            )
+        else:
+            # Writing every scene of an outline the schema will refuse costs N
+            # calls for nothing.
+            raise ValueError(
+                f"outline pass returned {len(outline_scenes)} scenes twice; a {effective_target}s "
+                f"video needs {low} to {high}"
+            )
         for index, sc in enumerate(outline_scenes, start=1):
             sc["key"] = rb._normalise_key(sc.get("key"), index)
             sc["component"] = rb._normalise_component(sc.get("component"))
-            sc["duration_seconds"] = max(12, min(90, int(_safe_int(sc.get("duration_seconds"), 30))))
+            sc["duration_seconds"] = max(
+                12, min(timing.MAX_SCENE_SECONDS, int(_safe_int(sc.get("duration_seconds"), 22)))
+            )
         if rb.enforce_cold_open(outline_scenes):
             logger.info("llm.remotion.outline.cold_open scene1=TitleScene->QuoteScene")
         _rescale_outline_durations(outline_scenes, effective_target)
@@ -1156,10 +1409,14 @@ class LLMClient:
             outline,
             outline_scenes,
             degradations,
+            feedback_by_key=(
+                {sc["key"]: repair_error[:REPAIR_ERROR_CHARS] for sc in outline_scenes} if repair_error else None
+            ),
             language=language,
             target_language_name=target_language_name,
             production_context=production_context,
             research_context=research_context,
+            stage="blueprint_scenes_repair" if repair_error else "blueprint_scenes",
         )
 
         data: dict[str, Any] = {
@@ -1179,6 +1436,8 @@ class LLMClient:
             return RemotionBlueprint.model_validate(data)
         except ValidationError as exc:
             logger.warning("llm.remotion.two_pass.invalid errors=%s", exc)
+            if repair_error:
+                raise
             return self.repair_remotion_blueprint(
                 prompt,
                 data,
@@ -1263,7 +1522,7 @@ class LLMClient:
             scene_dict: dict[str, Any] = {}
             errors: list[str] = []
             if feedback_by_key and sc["key"] in feedback_by_key:
-                errors = [f"visual review feedback: {feedback_by_key[sc['key']]}"]
+                errors = [f"the previous version was rejected: {feedback_by_key[sc['key']]}"]
             for attempt in range(self.settings.blueprint_scene_attempts):
                 request = dict(context)
                 if errors:
@@ -1280,6 +1539,8 @@ class LLMClient:
                         stage=stage,
                     )
                     payload = _extract_json_object(content)
+                except LLMConfigurationError:
+                    raise
                 except Exception as exc:
                     errors = [f"scene call failed: {exc}"]
                     logger.warning(
@@ -1348,15 +1609,28 @@ class LLMClient:
             return list(pool.map(write_scene, targets))
 
     def rewrite_remotion_scenes(
-        self, blueprint: "RemotionBlueprint", feedback_by_key: dict[str, str]
+        self,
+        blueprint: "RemotionBlueprint",
+        feedback_by_key: dict[str, str],
+        language: str = "en",
+        production_context: dict[str, Any] | None = None,
+        research_context: dict[str, Any] | None = None,
+        keep_narration: bool = False,
     ) -> "RemotionBlueprint":
-        """Rewrite ONLY the scenes flagged by the visual review, keeping the rest
-        of the blueprint untouched. Unchanged scenes keep their narration, so the
-        TTS cache reuses their WAVs on the next attempt."""
+        """Rewrite ONLY the scenes in *feedback_by_key* (flagged by the visual
+        review or named by a failure), keeping the rest of the blueprint
+        untouched. Unchanged scenes keep their narration, so the TTS cache
+        reuses their WAVs on the next attempt. With *keep_narration* the
+        rewritten scenes keep theirs too: only props and beats change."""
         from video_api.pipeline import remotion_blueprint as rb
 
         if not feedback_by_key or self.settings.fake_llm:
             return blueprint
+        if keep_narration:
+            feedback_by_key = {
+                key: f"{hint}\nKeep the narration word for word; change only the visual (props, beats)."
+                for key, hint in feedback_by_key.items()
+            }
         client = self._build_client()
         outline_scenes = [
             {
@@ -1367,6 +1641,7 @@ class LLMClient:
                 "goal": scene.visual_intent or scene.title,
                 "visual_idea": scene.visual_intent,
                 "figure_id": (scene.props or {}).get("figure_id"),
+                "source_ids": scene.source_ids,
             }
             for scene in blueprint.scenes
         ]
@@ -1395,6 +1670,10 @@ class LLMClient:
             only_keys=set(feedback_by_key),
             feedback_by_key=feedback_by_key,
             previous_by_key=previous_by_key,
+            language=normalize_language(language),
+            target_language_name=language_name(language),
+            production_context=production_context,
+            research_context=research_context,
             stage="blueprint_scenes_repair",
         )
         rewritten_by_key = {scene["key"]: scene for scene in rewritten}
@@ -1402,6 +1681,8 @@ class LLMClient:
         for scene in blueprint.scenes:
             if scene.key in rewritten_by_key:
                 scenes.append(rewritten_by_key[scene.key])
+                if keep_narration:
+                    scenes[-1]["narration"] = scene.narration
             else:
                 scenes.append(scene.model_dump())
         data = blueprint.model_dump()
@@ -1419,7 +1700,10 @@ class LLMClient:
         production_context: dict[str, Any] | None = None,
         research_context: dict[str, Any] | None = None,
         target_duration_seconds: int | None = None,
+        keep_narration: bool = False,
     ) -> "RemotionBlueprint":
+        """*keep_narration*: the failure concerns neither narration nor duration
+        (the caller classifies it by failed step), so no narration changes."""
         from video_api.pipeline import remotion_blueprint as rb
 
         if self.settings.fake_llm:
@@ -1440,56 +1724,48 @@ class LLMClient:
             or self.settings.default_target_duration_seconds
         )
         logger.info("llm.remotion.repair.start model=%s error_chars=%d", self.settings.openai_model, len(error_report))
-        content = self._complete(
+        # Never ask for the whole blueprint in one answer: past ~6 scenes it
+        # outgrows the token budget. A valid previous blueprint keeps its outline
+        # and gets its scenes rewritten per scene: only the scenes the error
+        # names, or all of them when it names none — unless *keep_narration*:
+        # then it comes back unchanged and the next attempt re-runs the failed
+        # step. A component-mix rejection (MotionQualityError) or a blueprint
+        # that never validated needs a new outline, then every scene, through
+        # the normal two-pass path.
+        blueprint: RemotionBlueprint | None = None
+        if isinstance(previous, dict) and previous.get("scenes") and "MotionQualityError" not in error_report:
+            try:
+                blueprint = RemotionBlueprint.model_validate(rb.normalize_remotion_blueprint(previous, target))
+            except (ValidationError, ValueError):
+                blueprint = None
+        if blueprint is not None:
+            keys = [scene.key for scene in blueprint.scenes]
+            named = set(_SCENE_KEY_RE.findall(error_report)) & set(keys)
+            if keep_narration and not named:
+                logger.info("llm.remotion.repair.unchanged reason=no_scene_named")
+                return blueprint
+            hint = error_report[:REPAIR_ERROR_CHARS]
+            logger.info("llm.remotion.repair.scenes scope=%s", sorted(named) or "all")
+            return self.rewrite_remotion_scenes(
+                blueprint,
+                {key: hint for key in (named or keys)},
+                language,
+                production_context=production_context,
+                research_context=research_context,
+                keep_narration=keep_narration,
+            )
+        logger.info("llm.remotion.repair.replan")
+        return self._generate_remotion_two_pass(
             client,
-            [
-                {"role": "system", "content": rb.REMOTION_SYSTEM_PROMPT},
-                {
-                    "role": "user",
-                    "content": json.dumps(
-                        {
-                            "task": "Repair this Remotion video blueprint JSON so it validates.",
-                            "original_prompt": prompt,
-                            "previous": previous,
-                            "errors": error_report,
-                            "production_context": production_context or {},
-                            "research_context": research_context or {},
-                            "output_language": normalize_language(language),
-                            "output_language_name": language_name(language),
-                            "language_rules": (
-                                f"Keep or rewrite all spoken narration and human-facing visual text in "
-                                f"{language_name(language)}. Scene keys still end in EN."
-                            ),
-                            "duration_policy": self._duration_policy(target),
-                            "repair_rules": (
-                                "Return the COMPLETE top-level object with fields title, theme, slug, "
-                                "target_duration_seconds, subject_area, difficulty, audience, teaching_goal, "
-                                "learning_objectives, style_notes, scenes. Keys ordered Scene1_...EN. "
-                                "Each scene needs a valid component + props. If narration is too short, "
-                                "LENGTHEN the spoken 'narration' until it meets duration_policy. Preserve "
-                                "scene keys, valid source_ids, teaching order, and already-valid narration "
-                                "unless fixing the reported error requires a change. When the error is a "
-                                "MotionQualityError, the returned component mix MUST be materially different "
-                                "and satisfy every blocking issue in its full motion report. Make the smallest "
-                                "semantically correct change: normally replace a non-recap BulletScene with a "
-                                "FlowScene, DiagramScene, TimelineScene, PlotScene, or other motion-led component. "
-                                "For cinematic mode, keep at most one BulletScene for the final recap. When stock "
-                                "media is allowed, add one or two ImageScene/FootageScene scenes only if a precise "
-                                "real-world image directly explains that narration; provide asset_query and never "
-                                "a URL. Never add generic B-roll merely to game the score."
-                            ),
-                        },
-                        ensure_ascii=True,
-                    ),
-                },
-            ],
-            temperature=0.2,
-            json_mode=True,
-            stage="blueprint_repair",
+            prompt,
+            previous.get("theme") if isinstance(previous, dict) else None,
+            target,
+            normalize_language(language),
+            language_name(language),
+            production_context,
+            research_context,
+            repair_error=error_report,
         )
-        logger.info("llm.remotion.repair.done model=%s response_chars=%d", self.settings.openai_model, len(content))
-        data = rb.normalize_remotion_blueprint(_extract_json_object(content), target)
-        return RemotionBlueprint.model_validate(data)
 
     def repair_blueprint(
         self,
@@ -1498,7 +1774,21 @@ class LLMClient:
         error_report: str,
         language: str = "en",
         target_duration_seconds: int | None = None,
+        keep_narration: bool = False,
     ) -> VideoBlueprint:
+        """*keep_narration*: same rule as repair_remotion_blueprint — an error
+        naming no scene returns the blueprint unchanged, otherwise every scene
+        keeps its narration (`text`) word for word."""
+        if keep_narration and isinstance(previous, dict) and previous.get("scenes"):
+            try:
+                unchanged = VideoBlueprint.model_validate(previous)
+            except ValidationError:
+                unchanged = None
+            if unchanged is not None and not set(_SCENE_KEY_RE.findall(error_report)) & {
+                scene.key for scene in unchanged.scenes
+            }:
+                logger.info("llm.repair.unchanged reason=no_scene_named")
+                return unchanged
         if self.settings.fake_llm:
             logger.info("llm.fake_repair.start prompt_chars=%d", len(prompt))
             target = target_duration_seconds or (
@@ -1540,12 +1830,12 @@ class LLMClient:
                             ),
                             "generation_guidelines": _load_generation_guidelines(self.settings),
                             "approved_visual_primitives": VISUAL_PRIMITIVES,
-                            "duration_policy": self._duration_policy(target),
+                            "duration_policy": self._duration_policy(target, timing.MANIM_SCENE_CAP),
                             "repair_rules": (
                                 "Return the COMPLETE top-level VideoBlueprint object, not a dictionary keyed by scene names. "
                                 "Required top-level fields are title, theme, slug, target_duration_seconds, subject_area, "
                                 "difficulty, audience, teaching_goal, learning_objectives, style_notes, and scenes. "
-                                "Keep target_duration_seconds, use 8-12 scenes for 3-5 minute videos, "
+                                "Keep target_duration_seconds, use the scene count in duration_policy, "
                                 "include duration_seconds and an approved visual primitive on every scene. "
                                 "If the error mentions narration being too short, LENGTHEN the spoken 'text' of "
                                 "scenes until the total word count satisfies duration_policy.min_total_narration_words; "
@@ -1563,4 +1853,10 @@ class LLMClient:
         logger.info("llm.repair.done model=%s response_chars=%d", self.settings.openai_model, len(content))
         data = _extract_json_object(content)
         data = _coerce_repaired_blueprint_shape(data, previous, prompt, target)
-        return VideoBlueprint.model_validate(_coerce_blueprint_shape(data))
+        repaired = VideoBlueprint.model_validate(_coerce_blueprint_shape(data))
+        if keep_narration and isinstance(previous, dict):
+            old_text = {s.get("key"): s.get("text") for s in previous.get("scenes") or [] if isinstance(s, dict)}
+            for scene in repaired.scenes:
+                if isinstance(old_text.get(scene.key), str):
+                    scene.text = old_text[scene.key]
+        return repaired

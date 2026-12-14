@@ -467,7 +467,7 @@ the render):
    - Layout: `TitleBar` (compact top-left title; `heroUntil={frames}` shows it
      large and centred until the first visual), `TITLE_STAGE_TOP` (px below
      which content goes), `Card`, `CodeCard`, `Pill`, `KernelBadge`, `HardwareBox`,
-     `Zone`, `Arrow`, `Terminal`, `CrossMark`, `Caption`, `Background`, `FitText`.
+     `Zone`, `Arrow`, `Terminal`, `CrossMark`, `Caption`, `FitText`.
    - Text fitting: `fitText`, `fitTogether`, `measureText`, `wrapText` — size any
      label that sits in a fixed box instead of hard-coding a font size.
    - Tokens/coords: `colors`, `fonts`, `fontSize`, `shadows`, `ON_DARK`,
@@ -488,3 +488,8 @@ Do NOT import `@remotion/transitions`, `@remotion/shapes`, `shiki`, `katex`,
 clients, or anything else — those resolve outside the barrel and the scene will
 be rejected. (Transitions between scenes are handled by the composition, not by
 individual scenes.)
+
+The static guard also rejects, by plain text match (comments and strings included),
+`globalThis`, `window`, `self`, `document`, `navigator`/`sendBeacon`, `import.meta`,
+`Function(`, `.constructor`, `localStorage`, `XMLHttpRequest` and `WebSocket`. A scene
+only draws frames from `frame`, `dur` and its props: it never needs any of them.

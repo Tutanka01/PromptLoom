@@ -34,9 +34,11 @@ export const SubtitleTrack: React.FC<{
   const active = cues.find((cue) => seconds >= cue.start - 0.04 && seconds <= cue.end + 0.04);
   if (!active) return null;
 
+  // A cue shorter than 0.11 s would make the range non-increasing (Remotion throws).
+  const held = Math.max(active.end - 0.05, active.start + 0.07);
   const fade = interpolate(
     seconds,
-    [active.start - 0.12, active.start + 0.06, active.end - 0.05, active.end + 0.16],
+    [active.start - 0.12, active.start + 0.06, held, Math.max(active.end + 0.16, held + 0.01)],
     [0, 1, 1, 0],
     {extrapolateLeft: "clamp", extrapolateRight: "clamp"},
   );

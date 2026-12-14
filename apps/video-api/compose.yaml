@@ -24,7 +24,11 @@ services:
     command: uvicorn video_api.main:app --host 0.0.0.0 --port 8080
     restart: unless-stopped
     ports:
-      - "${VIDEO_API_HOST_PORT:-8080}:8080"
+      # Loopback by default: the API is open when VIDEO_API_KEYS is empty. To
+      # serve the network, set VIDEO_API_BIND=0.0.0.0 AND VIDEO_API_KEYS.
+      - "${VIDEO_API_BIND:-127.0.0.1}:${VIDEO_API_HOST_PORT:-8080}:8080"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - video_jobs:/data/jobs
       - video_documents:/data/documents
@@ -96,9 +100,9 @@ services:
       VIDEO_API_TTS_SERVER_URL: ${VIDEO_API_TTS_SERVER_URL:-http://tts:8100}
       VIDEO_API_TTS_SERVER_API_KEY: ${VIDEO_API_TTS_SERVER_API_KEY:-}
       VIDEO_API_TTS_SERVER_TIMEOUT: ${VIDEO_API_TTS_SERVER_TIMEOUT:-3600}
-      # manim (default) keeps the Python/Manim path; remotion switches to the
-      # React/Remotion render engine (same TTS, assemble, verify).
-      VIDEO_API_RENDER_ENGINE: ${VIDEO_API_RENDER_ENGINE:-manim}
+      # remotion (default): React/Remotion render engine; manim keeps the
+      # Python/Manim path on explicit request (same TTS, assemble, verify).
+      VIDEO_API_RENDER_ENGINE: ${VIDEO_API_RENDER_ENGINE:-remotion}
       # Render speed knobs: Remotion output fps (30 default ~halves frames vs 60),
       # Chrome render concurrency (int or "75%"), and the x264 preset.
       VIDEO_API_RENDER_FPS: ${VIDEO_API_RENDER_FPS:-30}
@@ -131,6 +135,9 @@ services:
     # The schedule DB lives in /tmp (recreated on restart, which is fine).
     command: celery -A video_api.celery_app worker --beat --schedule=/tmp/celerybeat-schedule --loglevel=INFO --concurrency=${VIDEO_API_WORKER_CONCURRENCY:-1}
     restart: unless-stopped
+    # Linux Docker Engine does not resolve host.docker.internal by itself.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - video_jobs:/data/jobs
       - video_documents:/data/documents

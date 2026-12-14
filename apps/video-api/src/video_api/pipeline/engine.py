@@ -1,4 +1,4 @@
-"""Render-engine strategy: Manim (default) vs Remotion, selected by settings.
+"""Render-engine strategy: Remotion (default) vs Manim, selected by settings.
 
 The shared orchestrator (pipeline/production.py) drives the job lifecycle —
 repair loop, voice, render, assemble, verify, visual review — and delegates the
@@ -54,6 +54,7 @@ class Engine(Protocol):
         production_context: dict[str, Any] | None = None,
         research_context: dict[str, Any] | None = None,
         target: int | None = None,
+        keep_narration: bool = False,
     ) -> Any: ...
 
     def translate_blueprint(self, master: dict, language: str) -> Any: ...
@@ -126,9 +127,10 @@ class ManimEngine:
         production_context: dict[str, Any] | None = None,
         research_context: dict[str, Any] | None = None,
         target: int | None = None,
+        keep_narration: bool = False,
     ) -> Any:
         return self.llm.repair_blueprint(
-            prompt, previous, hint, language, target_duration_seconds=target
+            prompt, previous, hint, language, target_duration_seconds=target, keep_narration=keep_narration
         )
 
     def translate_blueprint(self, master: dict, language: str) -> Any:
@@ -296,6 +298,7 @@ class RemotionEngine:
         production_context: dict[str, Any] | None = None,
         research_context: dict[str, Any] | None = None,
         target: int | None = None,
+        keep_narration: bool = False,
     ) -> Any:
         return self.llm.repair_remotion_blueprint(
             prompt,
@@ -305,12 +308,13 @@ class RemotionEngine:
             production_context=production_context,
             research_context=research_context,
             target_duration_seconds=target,
+            keep_narration=keep_narration,
         )
 
     def translate_blueprint(self, master: dict, language: str) -> Any:
         return self.llm.translate_remotion_blueprint(master, language)
 
-    def repair_scenes(self, blueprint_data: dict, review: Any) -> Any | None:
+    def repair_scenes(self, blueprint_data: dict, review: Any, language: str = "en") -> Any | None:
         """Scene-level repair after a failed visual review: rewrite ONLY the
         flagged scenes (review feedback in context), keeping every clean scene's
         narration — so the TTS cache skips them on the re-run. Returns None when
@@ -337,7 +341,7 @@ class RemotionEngine:
             return None
         logger.info("engine.repair_scenes scenes=%s", ",".join(sorted(feedback)))
         return self.llm.rewrite_remotion_scenes(
-            blueprint, {key: " ".join(lines) for key, lines in feedback.items()}
+            blueprint, {key: " ".join(lines) for key, lines in feedback.items()}, language
         )
 
     def materialize(self, blueprint: Any, workspace: Path) -> Path:
@@ -368,11 +372,11 @@ class RemotionEngine:
 
 
 def make_engine(settings: Settings, llm: LLMClient) -> Engine:
-    engine = (settings.render_engine or "manim").strip().lower()
-    if engine == "remotion":
-        logger.info("engine.select engine=remotion")
-        return RemotionEngine(settings, llm)
-    if engine not in {"manim", ""}:
-        logger.warning("engine.unknown engine=%s falling back to manim", engine)
-    logger.info("engine.select engine=manim")
-    return ManimEngine(settings, llm)
+    engine = (settings.render_engine or "remotion").strip().lower()
+    if engine == "manim":
+        logger.info("engine.select engine=manim")
+        return ManimEngine(settings, llm)
+    if engine != "remotion":
+        logger.warning("engine.unknown engine=%s falling back to remotion", engine)
+    logger.info("engine.select engine=remotion")
+    return RemotionEngine(settings, llm)

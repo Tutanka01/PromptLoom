@@ -1,7 +1,7 @@
 """HTTP contracts of the TTS server."""
 from __future__ import annotations
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 # Keys become file names (<key>.wav) inside the job directory: the pattern is
 # the path-traversal guard for the download endpoint.
@@ -11,6 +11,14 @@ KEY_PATTERN = r"^[A-Za-z0-9_.-]{1,80}$"
 class BatchSegment(BaseModel):
     key: str = Field(pattern=KEY_PATTERN)
     text: str = Field(min_length=1)
+
+    @field_validator("key")
+    @classmethod
+    def _key_is_not_the_reference(cls, key: str) -> str:
+        # reference.wav is the uploaded voice reference of the job.
+        if key.lower() == "reference":
+            raise ValueError("segment key 'reference' is reserved")
+        return key
 
 
 class BatchRequest(BaseModel):

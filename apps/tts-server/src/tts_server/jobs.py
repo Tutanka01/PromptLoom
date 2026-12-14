@@ -13,7 +13,7 @@ Job state lives in memory and is mirrored to ``<data>/jobs/<id>/job.json``
 after every segment, so polling clients see progress and a restarted server
 can still serve completed downloads. Jobs interrupted by a restart are marked
 failed; the video job then fails without an LLM repair (a new job reuses the
-CAS only with TTS_SERVER_IMAGE_DIGEST set).
+CAS).
 """
 from __future__ import annotations
 
@@ -267,7 +267,10 @@ class JobStore:
                         segment.status = "failed"
                         segment.error = job.error
                 job.finished_at = time.time()
-                self._persist(job)
+                try:
+                    self._persist(job)
+                except Exception:  # noqa: BLE001 - a full disk must not kill the worker thread
+                    logger.exception("job.persist.failed id=%s", job.id)
 
     def _process(self, job: Job) -> None:
         if job.status == "completed":

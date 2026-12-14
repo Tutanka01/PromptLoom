@@ -254,7 +254,7 @@ Voir `.env.example`. Variables principales :
 | `TTS_SERVER_MODEL_REVISION` | vide | Vide = commit épinglé du moteur (`fd4b2543…` ou `cdd3b9…`). Un autre dépôt exige son commit exact sur 40 caractères ; tags et branches refusés. |
 | `TTS_SERVER_CODEC_MODEL` | `OpenMOSS-Team/MOSS-Audio-Tokenizer` | MOSS seulement : dépôt du codec chargé par le processeur MOSS. |
 | `TTS_SERVER_CODEC_REVISION` | `3cd226…ba782` | Commit exact du codec sur 40 caractères. Tags et branches refusés. |
-| `TTS_SERVER_IMAGE_DIGEST` | vide | Identité immuable de l'image déployée : `sha256:<64-hex>` ou `image@sha256:<64-hex>`. Requise pour réutiliser le CAS entre redémarrages. |
+| `TTS_SERVER_IMAGE_DIGEST` | vide | Identité immuable de l'image déployée : `sha256:<64-hex>` ou `image@sha256:<64-hex>`. Recommandée pour isoler le CAS entre rebuilds ; vide, une identité constante est utilisée. |
 | `TTS_SERVER_DEVICE` / `TTS_SERVER_DTYPE` | `auto` / `auto` | `auto` : CUDA si visible, sinon CPU ; BF16 dans les deux cas. |
 | `TTS_SERVER_MAX_NEW_TOKENS` | `4096` | Plafond absolu. Un plafond par segment est aussi dérivé de la longueur du texte. |
 | `TTS_SERVER_BATCH_SIZE` | `1` (`4` via `compose.gpu.yaml`) | Segments de même référence par passe. Augmenter prudemment et valider l'audio. |
@@ -314,12 +314,20 @@ uv venv && uv pip install -e '.[test]' && uv run pytest -q
 - Un job interrompu par un redémarrage devient
   `failed: interrupted by server restart`. Le job vidéo échoue alors
   clairement, sans réparation LLM (comme pour un serveur injoignable ou un
-  `409`/`422`). Un nouveau job ne réutilise les segments du CAS que si
-  `TTS_SERVER_IMAGE_DIGEST` est fixé (voir ci-dessous).
+  `409`/`422`). Un nouveau job réutilise les segments du CAS
+  (voir ci-dessous).
 - L'échantillonnage MOSS est stochastique : le cache stabilise aussi les prises
-  vocales entre réparations. Sans `TTS_SERVER_IMAGE_DIGEST` immuable, une
-  identité aléatoire propre au démarrage empêche tout hit après redémarrage,
-  même si les anciens fichiers restent sur disque.
+  vocales entre réparations. Sans `TTS_SERVER_IMAGE_DIGEST` immuable, l'identité d'image est une
+  constante (`unpinned-sha256:…`) : le CAS survit aux redémarrages, mais ne
+  distingue pas deux builds de l'image qui auraient les mêmes révisions de
+  modèle et les mêmes versions torch/transformers/qwen-tts. Fixe le digest pour
+  isoler les rebuilds.
+- Un segment dont l'audio atteint 95 % de son propre budget de tokens
+  (`estimate_new_tokens`, soit ~20 s au minimum) est un modèle qui ne s'arrête
+  pas : le job échoue (`failed`) et rien n'est mis en cache. Un narrateur
+  chinois sous ~3,5 caractères/s pourrait déclencher ce garde à tort.
+- Une clé de segment `reference` est refusée (`422`) : elle écraserait la voix
+  de référence du job.
 - `flash-attn` est optionnel et absent de l'image (il se compile). Sans lui, le
   moteur utilise PyTorch SDPA.
 - Une image = un moteur. `qwen-tts==0.1.1` épingle `transformers==4.57.3`,

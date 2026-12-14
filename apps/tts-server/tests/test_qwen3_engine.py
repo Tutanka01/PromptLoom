@@ -352,3 +352,43 @@ def test_missing_transcript_uses_the_explicit_x_vector_fallback(qwen3_client: Te
     call = qwen3_client.model.calls[-1]
     assert call["x_vector_only_mode"] is True
     assert call["ref_text"] is None
+
+
+def test_a_short_segment_that_runs_to_the_batch_cap_fails_the_job(qwen3_client: TestClient) -> None:
+    long_text = "Une phrase assez longue pour budgéter beaucoup de jetons. " * 12
+
+    def generate(**kwargs):
+        # The short text never stops: it fills the (longest text's) batch cap.
+        seconds = [30.0 if len(text) < 100 else 5.0 for text in kwargs["text"]]
+        return [[0.0] * int(24000 * s) for s in seconds], 24000
+
+    qwen3_client.model.generate_voice_clone = generate
+    payload = _payload(segments=[{"key": "Short", "text": "Court."}, {"key": "Long", "text": long_text}])
+    job_id = qwen3_client.post("/v1/tts/batch", json=payload, headers=AUTH).json()["job_id"]
+    state = _wait(qwen3_client, job_id)
+    assert state["status"] == "failed"
+    assert "failed to stop" in state["error"]
+    # Nothing was cached: the same request still misses and fails again.
+    job_id = qwen3_client.post("/v1/tts/batch", json=payload, headers=AUTH).json()["job_id"]
+    assert _wait(qwen3_client, job_id)["status"] == "failed"
+
+
+def test_normal_speech_is_far_below_the_divergence_threshold(qwen3_client: TestClient) -> None:
+    text = "Le noyau arbitre le matériel. " * 10  # ~300 chars, ~25 s of speech
+    qwen3_client.model.generate_voice_clone = lambda **kw: ([[0.0] * 24000 * 25 for _ in kw["text"]], 24000)
+    payload = _payload(segments=[{"key": "A", "text": text}])
+    job_id = qwen3_client.post("/v1/tts/batch", json=payload, headers=AUTH).json()["job_id"]
+    assert _wait(qwen3_client, job_id)["status"] == "completed"
+
+
+def test_slow_chinese_narration_is_not_flagged_as_a_runaway(qwen3_client: TestClient) -> None:
+    text = "内核负责在硬件和程序之间进行调度和管理。" * 5  # 100 chars
+    assert engine_module.estimate_new_tokens(text, 4096) > 100 / 3 * 12.5  # budget covers 3 chars/s
+    seconds = len(text) / 3.0  # slow Chinese pace
+    qwen3_client.model.generate_voice_clone = lambda **kw: (
+        [[0.0] * int(24000 * seconds) for _ in kw["text"]],
+        24000,
+    )
+    payload = _payload(language="zh", segments=[{"key": "A", "text": text}])
+    job_id = qwen3_client.post("/v1/tts/batch", json=payload, headers=AUTH).json()["job_id"]
+    assert _wait(qwen3_client, job_id)["status"] == "completed"

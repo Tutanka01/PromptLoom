@@ -11,9 +11,13 @@ import { BarChart, type Bar, type BarSeries } from "../../catalog/BarChart";
 import { Counter } from "../../catalog/Counter";
 import { Icon } from "../../catalog/Icon";
 import { Arrow, Caption, Card, FitText, Terminal, TITLE_STAGE_TOP, TitleBar, Zone } from "../../components/primitives";
-import { fitText, fitTogether, measureText } from "../../style/fit";
+import { fitText, fitTogether, measureText, wrapText } from "../../style/fit";
 import { alpha, colors, fonts, fontSize, HEIGHT, mu, mx, my, ON_DARK, PX_PER_UNIT, shadows, WIDTH } from "../../style/tokens";
 import { appear, beat, cueOr, dimAt, lastCue } from "../../style/anim";
+import { baseShot, type Cam, camHalf, cameraAt, camTransform, focusOn, followShots, moveHalf, type Rect, type Shot, unionRect, WIDE } from "../../style/camera";
+
+/** Inverse of smoothstep: the raw t at which an eased 0..1 beat reaches y. */
+const unsmooth = (y: number): number => 0.5 - Math.sin(Math.asin(1 - 2 * Math.max(0, Math.min(1, y))) / 3);
 
 /**
  * Data-driven STEM scene templates. Each reads plain props (no code) so a
@@ -55,6 +59,33 @@ const stageBottomU = (caption?: string): number => (HEIGHT / 2 - stageBottom(cap
 // The scene-to-scene envelope (fade/slide/wipe in and out) is owned by the
 // composition's SceneFrame — scenes only animate their own content.
 
+// Zoom bound of the cue camera on palette scenes: text is re-rasterised at the
+// zoomed size, so it stays sharp; beyond this a lone card fills the frame.
+const STAGE_ZOOM = 2.2;
+/** Frame-px rect of a box given by its centre and size in Manim units. */
+const unitRect = (x: number, y: number, w: number, h: number): Rect => [mx(x) - mu(w) / 2, my(y) - mu(h) / 2, mu(w), mu(h)];
+const cued = (cues: Base["cues"], i: number): boolean => cues?.[i] != null;
+/** What the cue camera shows: the stage band plus a small margin (still clear
+ * of the title and the caption). The view is clipped to it. */
+const cameraBand = (caption?: string) => ({ width: WIDTH, top: STAGE_TOP - 24, bottom: stageBottom(caption) + 16 });
+/** Cue camera of a palette scene. The wide shot frames the final content
+ * (`boxes`: every text/box element, with the moment it appears) so a sparse
+ * scene fills the band; each shot is then framed from there without cutting
+ * any box, and the scene returns to the wide shot. Undefined (no camera at
+ * all) when the wide shot is the identity and nothing is framed. */
+const useStageCamera = (dur: number, caption: string | undefined, shots: Shot[], boxes: Shot[], maxZoom = STAGE_ZOOM): Cam | undefined => {
+  const { p } = useP(dur);
+  const { fps } = useVideoConfig();
+  const band = cameraBand(caption);
+  const base = baseShot(boxes.map((b) => b.rect), band);
+  const keys = followShots(shots, boxes, dur, fps, band, maxZoom, base);
+  if (base === WIDE && keys.every((k) => k.cam === WIDE)) return undefined;
+  return cameraAt(p, keys, moveHalf(dur, fps), base);
+};
+/** Flex/grid layouts mirror in RTL; Manim-unit layouts (absolute `left`) do not. */
+const useRtl = (): boolean => useVideoConfig().props?.direction === "rtl";
+const mirror = (r: Rect, rtl: boolean): Rect => (rtl ? [WIDTH - r[0] - r[2], r[1], r[2], r[3]] : r);
+
 /**
  * Common frame of a palette scene: background, title, caption.
  *
@@ -63,7 +94,7 @@ const stageBottomU = (caption?: string): number => (HEIGHT / 2 - stageBottom(cap
  * large centred card and glides to its compact place as the visual arrives, so
  * a scene never opens on an empty stage while the narrator introduces it.
  */
-const Shell: React.FC<Base & { children: React.ReactNode; accentDefault?: string; reveal0?: number }> = ({
+const Shell: React.FC<Base & { children: React.ReactNode; accentDefault?: string; reveal0?: number; camera?: Cam }> = ({
   dur,
   accent,
   title,
@@ -71,6 +102,7 @@ const Shell: React.FC<Base & { children: React.ReactNode; accentDefault?: string
   children,
   accentDefault = colors.user,
   reveal0 = 0,
+  camera,
 }) => {
   const { p, w } = useP(dur);
   const ac = accent ?? accentDefault;
@@ -78,7 +110,15 @@ const Shell: React.FC<Base & { children: React.ReactNode; accentDefault?: string
     <AbsoluteFill>
       <AmbientBackground accent={ac} />
       {title ? <TitleBar label={title} accent={ac} opacity={appear(p, 0, Math.min(0.04, 12 / dur))} heroUntil={Math.round(Math.max(0, reveal0) * dur)} /> : null}
-      {children}
+      {camera ? (
+        // Only the stage zooms: the title and caption stay put, and the zoomed
+        // content is clipped to the band between them (with a small margin).
+        <AbsoluteFill style={{ clipPath: `inset(${cameraBand(caption).top}px 0 ${HEIGHT - cameraBand(caption).bottom}px 0)` }}>
+          <AbsoluteFill style={{ transformOrigin: `0 ${cameraBand(caption).top}px`, transform: camTransform(camera) }}>{children}</AbsoluteFill>
+        </AbsoluteFill>
+      ) : (
+        children
+      )}
       {caption ? (
         <Caption x={0} y={-3.1} label={caption} color={colors.muted} size={fontSize.caption + 2} opacity={appear(p, 0.55, 0.55 + w(0.13))} width={14} />
       ) : null}
@@ -119,10 +159,20 @@ export const BulletScene: React.FC<Base & { bullets: string[]; icons?: (string |
   const starts = items.map((_, i) => cueOr(cues, i, 0.12 + i * 0.12));
   const withIcon = items.filter((_, i) => icons?.[i]).length;
   const split = withIcon > 0 && withIcon * 2 >= items.length;
-  // One size for the whole list: the largest at which every bullet fits.
+  // One size for the whole list: the largest at which every bullet fits its
+  // width and the whole list fits the stage height.
   const textW = split ? 1000 : 1480;
-  const fit = fitTogether(items, { width: textW, maxLines: split ? 3 : 2, max: split ? 50 : 54, min: 34, weight: 500 });
-  const size = fit.fontSize;
+  const gap = split ? 38 : 42;
+  const listHeight = (sz: number): number =>
+    items.reduce((sum, b) => sum + wrapText(b, sz, textW, 500).lines.length * sz * 1.25, 0) + gap * Math.max(0, items.length - 1);
+  let size = 34;
+  for (let max = split ? 50 : 54; max > 34; max -= 2) {
+    const sz = fitTogether(items, { width: textW, maxLines: split ? 3 : 2, max, min: 34, weight: 500 }).fontSize;
+    if (listHeight(sz) <= stageBottom(caption) - STAGE_TOP) {
+      size = sz;
+      break;
+    }
+  }
   const lineH = size * 1.25;
   const markSize = Math.round(size * 0.9);
   const bottom = stageBottom(caption);
@@ -132,7 +182,7 @@ export const BulletScene: React.FC<Base & { bullets: string[]; icons?: (string |
     if (p >= s) active = i;
   });
   const list = (
-    <div style={{ display: "flex", flexDirection: "column", gap: split ? 38 : 42, ...(split ? { width: textW + markSize + 26 } : { maxWidth: textW + markSize + 26 }), flexShrink: 0 }}>
+    <div style={{ display: "flex", flexDirection: "column", gap, ...(split ? { width: textW + markSize + 26 } : { maxWidth: textW + markSize + 26 }), flexShrink: 0 }}>
       {items.map((b, i, arr) => {
         const start = starts[i];
         const enter = appear(p, start, start + w(0.1));
@@ -156,6 +206,28 @@ export const BulletScene: React.FC<Base & { bullets: string[]; icons?: (string |
         );
       })}
     </div>
+  );
+  // Camera on the single-column list only: the split layout already has a
+  // per-bullet focus (the medallion). Rows span the list's width, symmetric
+  // about the centre, so the framing holds in RTL.
+  // The browser wraps each bullet at the full text width (no fitText safety margin).
+  const rowLines = items.map((b) => wrapText(b, size, textW, 500).lines.length);
+  const listH = listHeight(size);
+  const listW = Math.min(textW, Math.max(...items.map((b) => wrapText(b, size, textW, 500).widest))) + markSize + 26;
+  let rowTop = STAGE_TOP + (bottom - STAGE_TOP - listH) / 2;
+  const rows: Shot[] = items.map((_, i) => {
+    const row: Shot = { at: starts[i], rect: [(WIDTH - listW) / 2, rowTop, listW, rowLines[i] * lineH] };
+    rowTop += rowLines[i] * lineH + gap;
+    return row;
+  });
+  // Each spoken bullet is framed with the one before it (never a lone line),
+  // and no framing sets the text above ~96 px.
+  const camera = useStageCamera(
+    dur,
+    caption,
+    split ? [] : rows.flatMap((r, i) => (cued(cues, i) ? [{ at: r.at, rect: i > 0 ? unionRect(rows[i - 1].rect, r.rect) : r.rect }] : [])),
+    split ? [] : rows,
+    Math.min(STAGE_ZOOM, 96 / size),
   );
   const medallion = 400;
   const panel = split ? (
@@ -192,7 +264,7 @@ export const BulletScene: React.FC<Base & { bullets: string[]; icons?: (string |
     </div>
   ) : null;
   return (
-    <Shell dur={dur} accent={ac} title={title} caption={caption} reveal0={starts[0]}>
+    <Shell dur={dur} accent={ac} title={title} caption={caption} reveal0={starts[0]} camera={camera}>
       <div style={{ position: "absolute", left: 0, width: WIDTH, top: STAGE_TOP, height: bottom - STAGE_TOP, display: "flex", alignItems: "center", justifyContent: "center", gap: split ? 110 : 0 }}>
         {list}
         {panel}
@@ -342,8 +414,10 @@ export const PlotScene: React.FC<
   const c1 = Math.max(c0 + 0.1, cueOr(cues, 1, 0.5));
   const draw = interpolate(p, [c0, c0 + w(0.33, 4)], [0, 1], clamp);
   const fn = fnFromPoints(points ?? []);
-  const sweepX = sweep ? interpolate(p, [c1, Math.min(0.95, c1 + 0.4)], [xRange[0], xRange[1]], clamp) : null;
-  const areaTo = area ? interpolate(p, [c1, Math.min(0.92, c1 + 0.35)], [xRange[0], xRange[1]], clamp) : null;
+  // A late cue (up to ~0.88, and c1 >= c0 + 0.1) must still give an increasing
+  // range: Remotion throws on [0.96, 0.95] and the whole render fails.
+  const sweepX = sweep ? interpolate(p, [c1, Math.max(c1 + 0.02, Math.min(0.95, c1 + 0.4))], [xRange[0], xRange[1]], clamp) : null;
+  const areaTo = area ? interpolate(p, [c1, Math.max(c1 + 0.02, Math.min(0.92, c1 + 0.35))], [xRange[0], xRange[1]], clamp) : null;
   const marks = (markers ?? []).map((m, i) => ({
     ...m,
     guides: m.guides ?? true,
@@ -441,11 +515,23 @@ export const DiagramScene: React.FC<
     const shift = Math.max(-6.1 - (mid - (span * k) / 2), Math.min(6.1 - (mid + (span * k) / 2), 0));
     row.forEach((n) => (n.x = mid + (n.x - mid) * k + shift));
   }
+  // Few, well-spaced nodes get proportionally larger cards and text (x1 at
+  // ~3.7 units between same-row neighbours, up to x1.6); a row of three is
+  // as wide as the band already, so its cards grow rather than the camera.
+  let rowGap = 6;
+  let colGap = 6;
+  for (const a of placed)
+    for (const b of placed) {
+      if (a === b) continue;
+      if (Math.abs(a.y - b.y) < 1.5) rowGap = Math.min(rowGap, Math.abs(a.x - b.x));
+      else if (Math.abs(a.x - b.x) < 4) colGap = Math.min(colGap, Math.abs(a.y - b.y));
+    }
+  const g = Math.max(1, Math.min(1.6, rowGap / 3.7, (colGap - 0.5) / 1.15));
   // Each card is sized to its label, never wider than the gap to its nearest
   // neighbour on the same row, and kept between the title bar and the caption.
   const boxes: Record<string, NodeBox> = {};
   placed.forEach((n, i) => {
-    let room = 4.4;
+    let room = 4.4 * g;
     for (const o of placed) {
       if (o === n || Math.abs(o.y - n.y) >= 1.5) continue;
       // A labelled edge between the two keeps ~1.3 units free for its label.
@@ -453,9 +539,9 @@ export const DiagramScene: React.FC<
       room = Math.min(room, Math.abs(o.x - n.x) - keep);
     }
     const maxW = Math.max(1.7, room);
-    const fit = fitText(n.label, { width: mu(maxW) - 40, maxLines: 3, max: 38, min: 22, lineHeight: 1.15 });
-    const w = Math.min(maxW, Math.max(2.1, (fit.width + 52) / PX_PER_UNIT));
-    const h = Math.max(1.15, ((n.icon ? 46 : 0) + fit.lines * fit.fontSize * 1.15 + 40) / PX_PER_UNIT);
+    const fit = fitText(n.label, { width: mu(maxW) - 40, maxLines: 3, max: Math.round(38 * g), min: 22, lineHeight: 1.15 });
+    const w = Math.min(maxW, Math.max(2.1 * g, (fit.width + 52) / PX_PER_UNIT));
+    const h = Math.max(1.15 * g, ((n.icon ? 6 + Math.round(40 * g) : 0) + fit.lines * fit.fontSize * 1.15 + 40) / PX_PER_UNIT);
     boxes[n.id] = {
       x: Math.max(-6.9 + w / 2, Math.min(6.9 - w / 2, n.x)),
       y: Math.max(yBottom + h / 2, Math.min(yTop - h / 2, n.y)),
@@ -466,26 +552,55 @@ export const DiagramScene: React.FC<
     };
   });
   const firstNode = Math.min(...Object.values(boxes).map((b) => b.start));
+  // Each node is framed with the neighbours it is linked to as it appears, so
+  // the arrow (and its label) drawn at that moment is in the shot too.
+  const boxRect = (b: NodeBox): Rect => unitRect(b.x, b.y, b.w, b.h);
+  const shots: Shot[] = placed.flatMap((n, i) => {
+    const b = boxes[n.id];
+    if (!cued(cues, i)) return [];
+    let rect = boxRect(b);
+    for (const e of edges) {
+      const other = e.from === n.id ? boxes[e.to] : e.to === n.id ? boxes[e.from] : undefined;
+      if (other && other.start <= b.start) rect = unionRect(rect, boxRect(other));
+    }
+    return [{ at: b.start, rect }];
+  });
+  const edgeGeo = edges.map((e, i) => {
+    const a = boxes[e.from];
+    const b = boxes[e.to];
+    if (!a || !b) return null;
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const from = exitPoint(a, dx, dy);
+    const to = exitPoint(b, -dx, -dy);
+    // Overlapping cards: no room for an arrow between them.
+    if ((to[0] - from[0]) * dx + (to[1] - from[1]) * dy <= 0) return null;
+    // An edge never draws toward a node that hasn't appeared yet (cues can
+    // reorder node reveals relative to the default grid).
+    const start = Math.max(a.start, b.start) + w(0.04, 0.3 + (i % 3) * 0.15);
+    const label = (e.label ?? "").trim();
+    const lengthPx = mu(Math.hypot(to[0] - from[0], to[1] - from[1]));
+    const labelFit = label ? fitText(label, { width: Math.max(180, Math.min(400, lengthPx * 0.9)), maxLines: 2, max: Math.round(28 * Math.min(g, 1.3)), min: 20 }) : null;
+    return { e, from, to, start, label, labelFit };
+  });
+  // Cards and edge-label pills: none may be cut by a framing.
+  const frameBoxes: Shot[] = [
+    ...Object.values(boxes).map((b) => ({ at: b.start, rect: boxRect(b) })),
+    ...edgeGeo.flatMap((g) => {
+      if (!g || !g.labelFit) return [];
+      const lw = g.labelFit.width + 34;
+      const lh = g.labelFit.lines * g.labelFit.fontSize * 1.15 + 14;
+      return [{ at: g.start, rect: [mx((g.from[0] + g.to[0]) / 2) - lw / 2, my((g.from[1] + g.to[1]) / 2) - lh / 2, lw, lh] as Rect }];
+    }),
+  ];
+  const camera = useStageCamera(dur, caption, shots, frameBoxes, STAGE_ZOOM / g);
   return (
-    <Shell dur={dur} accent={accent ?? colors.user} title={title} caption={caption} reveal0={Number.isFinite(firstNode) ? firstNode : 0.12}>
-      {edges.map((e, i) => {
-        const a = boxes[e.from];
-        const b = boxes[e.to];
-        if (!a || !b) return null;
-        const dx = b.x - a.x;
-        const dy = b.y - a.y;
-        const from = exitPoint(a, dx, dy);
-        const to = exitPoint(b, -dx, -dy);
-        // Overlapping cards: no room for an arrow between them.
-        if ((to[0] - from[0]) * dx + (to[1] - from[1]) * dy <= 0) return null;
-        // An edge never draws toward a node that hasn't appeared yet (cues can
-        // reorder node reveals relative to the default grid).
-        const start = Math.max(a.start, b.start) + w(0.04, 0.3 + (i % 3) * 0.15);
+    <Shell dur={dur} accent={accent ?? colors.user} title={title} caption={caption} reveal0={Number.isFinite(firstNode) ? firstNode : 0.12} camera={camera}>
+      {edgeGeo.map((g, i) => {
+        if (!g) return null;
+        const { e, from, to, start, label, labelFit } = g;
         const prog = interpolate(p, [start, start + w(0.1)], [0, 1], { extrapolateLeft: "clamp", extrapolateRight: "clamp" });
         const color = e.color ?? colors.muted;
-        const label = (e.label ?? "").trim();
-        const lengthPx = mu(Math.hypot(to[0] - from[0], to[1] - from[1]));
-        const labelFit = label ? fitText(label, { width: Math.max(180, Math.min(400, lengthPx * 0.9)), maxLines: 2, max: 28, min: 20 }) : null;
         return (
           <React.Fragment key={i}>
             <Arrow from={from} to={to} color={color} width={4} progress={prog} />
@@ -526,7 +641,7 @@ export const DiagramScene: React.FC<
           <div key={n.id} style={{ transform: `scale(${s})`, transformOrigin: `${mx(box.x)}px ${my(box.y)}px` }}>
             <Card x={box.x} y={box.y} w={box.w} h={box.h} accent={color} opacity={interpolate(p, [box.start, box.start + w(0.08)], [0, 1], { extrapolateLeft: "clamp", extrapolateRight: "clamp" })} fontPx={box.fontSize}>
               <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 6 }}>
-                {n.icon ? <Icon name={n.icon} size={40} color={color} /> : null}
+                {n.icon ? <Icon name={n.icon} size={Math.round(40 * g)} color={color} /> : null}
                 <div style={{ width: mu(box.w) - 40, fontSize: box.fontSize, lineHeight: 1.15, textWrap: "balance", overflowWrap: "anywhere" }}>{n.label}</div>
               </div>
             </Card>
@@ -550,10 +665,24 @@ export const ComparisonScene: React.FC<
   const colW = 820;
   const leftItems = (left.items ?? []).slice(0, 5);
   const rightItems = (right.items ?? []).slice(0, 5);
-  // Both columns share one item size and one header size, so they read as a pair.
-  const itemSize = fitTogether([...leftItems, ...rightItems], { width: colW - 124, maxLines: 3, max: 44, min: 30, weight: 500 }).fontSize;
-  const headSize = fitTogether([left.label, right.label], { width: colW, maxLines: 1, max: 46, min: 30, weight: 700 }).fontSize;
   const bottom = stageBottom(caption);
+  // The grid's height is its content's: estimated from the wrapped items
+  // (rows are stretched to the taller column).
+  const colH = (items: string[], sz: number): number =>
+    92 + items.reduce((sum, it) => sum + wrapText(it, sz, (colW - 124) * 0.96, 500).lines.length * sz * 1.25, 0) + 30 * Math.max(0, items.length - 1);
+  // Both columns share one item size and one header size, so they read as a
+  // pair. Short columns get larger text (up to 60 px), while the grid keeps to
+  // ~3/4 of the stage height.
+  const fitItems = (max: number): number => fitTogether([...leftItems, ...rightItems], { width: colW - 124, maxLines: 3, max, min: 30, weight: 500 }).fontSize;
+  let itemSize = fitItems(44);
+  for (let max = 60; max > 44; max -= 2) {
+    const sz = fitItems(max);
+    if (sz * 1.25 + 26 + Math.max(colH(leftItems, sz), colH(rightItems, sz)) <= 0.75 * (bottom - STAGE_TOP)) {
+      itemSize = sz;
+      break;
+    }
+  }
+  const headSize = fitTogether([left.label, right.label], { width: colW, maxLines: 1, max: Math.max(46, itemSize + 4), min: 30, weight: 700 }).fontSize;
   // Cue order matches the blueprint contract: all left items, then all right
   // items. Each column's zone/header leads its first cued item slightly.
   const column = (side: { label: string }, items: string[], color: string, base: number, offset: number, col: 1 | 2) => {
@@ -596,8 +725,20 @@ export const ComparisonScene: React.FC<
     );
   };
   const firstZone = cues?.[0] != null ? Math.max(0.03, (cues[0] as number) - 0.08) : 0.1;
+  // One framing per column, as its zone appears, centred in the stage like the grid.
+  const rtl = useRtl();
+  const gridH = headSize * 1.2 + 26 + Math.max(colH(leftItems, itemSize), colH(rightItems, itemSize));
+  const gridTop = STAGE_TOP + (bottom - STAGE_TOP - gridH) / 2;
+  const gridLeft = (WIDTH - 2 * colW - 70) / 2;
+  const rightZone = cues?.[leftItems.length] != null ? Math.max(0.03, (cues[leftItems.length] as number) - 0.08) : 0.22;
+  const cols: Shot[] = [
+    { at: firstZone, rect: mirror([gridLeft, gridTop, colW, gridH], rtl) },
+    { at: rightZone, rect: mirror([gridLeft + colW + 70, gridTop, colW, gridH], rtl) },
+  ];
+  // No framing sets the items above ~96 px.
+  const camera = useStageCamera(dur, caption, cols.filter((_, k) => cued(cues, k === 0 ? 0 : leftItems.length)), cols, Math.min(STAGE_ZOOM, 96 / itemSize));
   return (
-    <Shell dur={dur} accent={accent ?? colors.user} title={title} caption={caption} reveal0={firstZone}>
+    <Shell dur={dur} accent={accent ?? colors.user} title={title} caption={caption} reveal0={firstZone} camera={camera}>
       <div
         style={{
           position: "absolute",
@@ -635,8 +776,11 @@ export const LayeredSystemScene: React.FC<
   const stackTop = (top + bottom) / 2 + (n * bandH + (n - 1) * gap) / 2;
   const BAND_W = 12;
   const textW = mu(BAND_W) - 90;
+  // Each band is framed whole (a band cut at the frame edge reads as an error).
+  const bands: Shot[] = items.map((_, i) => ({ at: cueOr(cues, i, 0.12 + i * 0.12), rect: unitRect(0, stackTop - bandH / 2 - i * (bandH + gap), BAND_W, bandH) }));
+  const camera = useStageCamera(dur, caption, bands.filter((_, i) => cued(cues, i)), bands);
   return (
-    <Shell dur={dur} accent={accent ?? colors.user} title={title} caption={caption} reveal0={cueOr(cues, 0, 0.12)}>
+    <Shell dur={dur} accent={accent ?? colors.user} title={title} caption={caption} reveal0={cueOr(cues, 0, 0.12)} camera={camera}>
       {items.map((layer, i) => {
         const cy = stackTop - bandH / 2 - i * (bandH + gap);
         const start = cueOr(cues, i, 0.12 + i * 0.12);
@@ -699,18 +843,34 @@ export const TimelineScene: React.FC<
   const x0 = -5.5;
   const x1 = 5.5;
   const span = n > 1 ? (x1 - x0) / (n - 1) : 0;
+  // Fewer steps, larger cards and text: x1 for five steps, up to x1.45.
+  const g = n > 1 ? Math.max(1, Math.min(1.45, span / 3.2)) : 1.45;
+  const cardW = 1.8 * g;
+  const cardH = 1.2 * g;
+  const subSize = Math.round(28 * g);
   // A label never spills into its neighbour's slot.
-  const labelW = mu(Math.min(3.4, n > 1 ? span - 0.2 : 6));
-  const labelSize = fitTogether(items.map((st) => st.label), { width: labelW, maxLines: 3, max: 38, min: 24 }).fontSize;
+  const labelW = mu(Math.min(3.4 * g, n > 1 ? span - 0.2 : 6));
+  const labelSize = fitTogether(items.map((st) => st.label), { width: labelW, maxLines: 3, max: Math.round(38 * g), min: 24 }).fontSize;
   // Baseline + numbered cards sit a little above the stage centre, labels hang below.
-  const yLine = (stageTopU() + stageBottomU(caption)) / 2 + 0.55;
+  const yLine = (stageTopU() + stageBottomU(caption)) / 2 + 0.55 * g;
+  const labelTop = yLine - cardH / 2 - 0.35;
+  // Each step framed with its label and sub (below the card).
+  const stepBoxes: Shot[] = items.map((step, i) => {
+    const cx = n > 1 ? x0 + i * span : 0;
+    const label = wrapText(step.label, labelSize, labelW * 0.96, 600);
+    const labelH = label.lines.length * labelSize * 1.2 + (step.sub ? 8 + 2 * subSize * 1.2 : 0);
+    const labelPx = Math.max(label.widest, step.sub ? Math.min(labelW, measureText(step.sub, subSize, 400)) : 0);
+    const card = unitRect(cx, yLine, cardW, cardH);
+    return { at: cueOr(cues, i, 0.2 + i * 0.14), rect: unionRect(card, [mx(cx) - labelPx / 2, my(labelTop), labelPx, labelH]) };
+  });
+  const camera = useStageCamera(dur, caption, stepBoxes.filter((_, i) => cued(cues, i)), stepBoxes, STAGE_ZOOM / g);
   return (
-    <Shell dur={dur} accent={ac} title={title} caption={caption} reveal0={0.1}>
+    <Shell dur={dur} accent={ac} title={title} caption={caption} reveal0={0.1} camera={camera}>
       {/* The baseline runs BETWEEN the cards (never behind one), so a past step
           can be dimmed with opacity in the dark and the light themes alike. */}
       {Array.from({ length: n + 1 }, (_, k) => {
-        const from = k === 0 ? x0 - 0.9 - 0.45 : x0 + (k - 1) * span + 0.9 + 0.05;
-        const to = k === n ? x1 + 0.9 + 0.45 : x0 + k * span - 0.9 - 0.05;
+        const from = k === 0 ? x0 - cardW / 2 - 0.45 : x0 + (k - 1) * span + cardW / 2 + 0.05;
+        const to = k === n ? x1 + cardW / 2 + 0.45 : x0 + k * span - cardW / 2 - 0.05;
         if (n === 1 || to - from < 0.1) return null;
         const t = 0.1 + w(k * 0.03, k * 0.12);
         return <Arrow key={`b${k}`} from={[from, yLine]} to={[to, yLine]} color={colors.edge} width={4} progress={appear(p, t, t + w(0.1))} />;
@@ -723,11 +883,11 @@ export const TimelineScene: React.FC<
         return (
           <React.Fragment key={i}>
             <div style={{ opacity: op * focus }}>
-              <Card x={cx} y={yLine} w={1.8} h={1.2} accent={ac} fontPx={46}>{`${i + 1}`}</Card>
+              <Card x={cx} y={yLine} w={cardW} h={cardH} accent={ac} fontPx={Math.round(46 * g)}>{`${i + 1}`}</Card>
             </div>
-            <div style={{ position: "absolute", left: mx(cx) - labelW / 2, top: my(yLine - 0.95), width: labelW, textAlign: "center", opacity: op }}>
+            <div style={{ position: "absolute", left: mx(cx) - labelW / 2, top: my(labelTop), width: labelW, textAlign: "center", opacity: op }}>
               <div style={{ color: colors.text, fontFamily: fonts.sans, fontSize: labelSize, fontWeight: 600, lineHeight: 1.2, textWrap: "balance", overflowWrap: "anywhere" }}>{step.label}</div>
-              {step.sub ? <FitText text={step.sub} width={labelW} maxLines={2} max={28} min={20} weight={400} color={colors.muted} style={{ marginTop: 8 }} /> : null}
+              {step.sub ? <FitText text={step.sub} width={labelW} maxLines={2} max={subSize} min={20} weight={400} color={colors.muted} style={{ marginTop: 8 }} /> : null}
             </div>
           </React.Fragment>
         );
@@ -797,9 +957,23 @@ export const MemoryScene: React.FC<Base & { cells: MemoryCell[]; cols?: number }
   const gap = 0.3;
   const cellW = Math.min(3.2, (13.2 - (colsUsed - 1) * gap) / colsUsed);
   const cellH = Math.min(1.5, (stageTopU() - stageBottomU(caption) - 0.5 - (rows - 1) * gap) / rows);
+  const gridY = (stageTopU() + stageBottomU(caption)) / 2;
+  // One cue per cell (blueprint contract): a cell is framed when it is spoken,
+  // and the progressive reveal never lags behind the cell being framed.
+  const totalW = colsUsed * cellW + (colsUsed - 1) * gap;
+  const totalH = rows * cellH + (rows - 1) * gap;
+  const cellAt = (i: number): Rect =>
+    unitRect(-totalW / 2 + cellW / 2 + (i % colsUsed) * (cellW + gap), gridY + totalH / 2 - cellH / 2 - Math.floor(i / colsUsed) * (cellH + gap), cellW, cellH);
+  const spoken = cells.reduce((k, _, i) => (cued(cues, i) && p >= cueOr(cues, i, 2) ? i + 1 : k), 0);
+  // A cell is on screen from its cue or from the progressive reveal, whichever is first.
+  const cellBoxes: Shot[] = cells.map((_, i) => ({
+    at: Math.min(cueOr(cues, i, 2), c0 + unsmooth((i + 0.01) / Math.max(1, cells.length)) * (cEnd - c0)),
+    rect: cellAt(i),
+  }));
+  const camera = useStageCamera(dur, caption, cells.flatMap((_, i) => (cued(cues, i) ? [{ at: cueOr(cues, i, 0), rect: cellAt(i) }] : [])), cellBoxes);
   return (
-    <Shell dur={dur} accent={ac} title={title} caption={caption} reveal0={c0}>
-      <MemoryGrid cells={cells} cols={colsUsed} cellW={cellW} cellH={cellH} gap={gap} x={0} y={(stageTopU() + stageBottomU(caption)) / 2} reveal={appear(p, c0, cEnd)} accent={ac} />
+    <Shell dur={dur} accent={ac} title={title} caption={caption} reveal0={c0} camera={camera}>
+      <MemoryGrid cells={cells} cols={colsUsed} cellW={cellW} cellH={cellH} gap={gap} x={0} y={gridY} reveal={Math.max(appear(p, c0, cEnd), (spoken - 0.01) / Math.max(1, cells.length))} accent={ac} />
     </Shell>
   );
 };
@@ -810,8 +984,16 @@ export const FlowScene: React.FC<Base & { stages: { label: string; sub?: string;
   const items = (stages ?? []).slice(0, 5);
   const n = Math.max(1, items.length);
   const ac = accent ?? colors.success;
-  const x0 = -5.4;
-  const x1 = 5.4;
+  // Cards and their sub-captions stay inside their own slot; one label size
+  // for every stage, fitted to the card (icon above the label). Fewer stages,
+  // larger cards and text (up to x1.45): the row keeps its outer edges (+-6.75
+  // units) and at least 1.3 units of arrow between cards.
+  const baseW = n > 1 ? Math.min(2.7, 10.8 / (n - 1) - 0.4) : 3.0;
+  const cardW = Math.max(baseW, Math.min(baseW * 1.45, n > 1 ? (13.5 - 1.3 * (n - 1)) / n : 99));
+  const g = cardW / baseW;
+  const subSize = Math.round(27 * g);
+  const x1 = n > 1 ? Math.min(5.4, 6.75 - cardW / 2) : 0;
+  const x0 = -x1;
   const span = n > 1 ? (x1 - x0) / (n - 1) : 0;
   const xs = items.map((_, i) => (n > 1 ? x0 + i * span : 0));
   const y = (stageTopU() + stageBottomU(caption)) / 2 + 0.25;
@@ -824,17 +1006,39 @@ export const FlowScene: React.FC<Base & { stages: { label: string; sub?: string;
   const seg = Math.max(0, Math.min(n - 2, Math.floor(segF)));
   const segP = n > 1 ? segF - seg : 0;
   const active = Math.min(n - 1, Math.round(travel * (n - 1)));
-  // Cards and their sub-captions stay inside their own slot; one label size
-  // for every stage, fitted to the card (icon above the label).
-  const cardW = n > 1 ? Math.min(2.7, span - 0.4) : 3.0;
   const labelW = mu(cardW) - 32;
   const hasIcon = items.some((st) => st.icon);
-  const labelFit = fitTogether(items.map((st) => st.label), { width: labelW, maxLines: hasIcon ? 2 : 3, max: 34, min: 22, lineHeight: 1.15 });
+  const labelFit = fitTogether(items.map((st) => st.label), { width: labelW, maxLines: hasIcon ? 2 : 3, max: Math.round(34 * g), min: 22, lineHeight: 1.15 });
   const labelSize = labelFit.fontSize;
-  const cardH = Math.max(1.2, ((hasIcon ? 46 : 0) + labelFit.lines * labelSize * 1.15 + 40) / PX_PER_UNIT);
-  const subW = n > 1 ? Math.min(2.9, span - 0.15) : 3.4;
+  const cardH = Math.max(1.2 * g, ((hasIcon ? 8 + Math.round(38 * g) : 0) + labelFit.lines * labelSize * 1.15 + 40) / PX_PER_UNIT);
+  const subW = n > 1 ? Math.min(2.9 * g, span - 0.15) : 3.4 * g;
+  // Narrated flows only: each stage is framed when the token reaches it, i.e.
+  // when the eased travel equals i / (n - 1). The shot covers the token lane
+  // above the card and its sub-caption below.
+  const subRect = (i: number): Rect | null => {
+    const sub = items[i].sub;
+    if (!sub) return null;
+    const lines = wrapText(sub, subSize, mu(subW) * 0.96, 700);
+    const subPx = Math.min(mu(subW), lines.widest);
+    return [mx(xs[i]) - subPx / 2, my(y - cardH / 2 - 0.55) - subSize / 2, subPx, lines.lines.length * subSize * 1.22];
+  };
+  const stageBoxes: Shot[] = xs.flatMap((x, i) => {
+    const at = 0.12 + w(i * 0.06, i * 0.5);
+    const sub = subRect(i);
+    return [{ at, rect: unitRect(x, y, cardW, cardH) }, ...(sub ? [{ at, rect: sub }] : [])];
+  });
+  const shots: Shot[] =
+    n > 1 && cues?.some((c) => c != null)
+      ? xs.map((x, i) => {
+          const sub = subRect(i);
+          const rect = unionRect(unitRect(x, y + 0.2, cardW, cardH + 0.9), sub ?? unitRect(x, y, cardW, cardH));
+          return { at: t0 + unsmooth(i / (n - 1)) * (t1 - t0), rect };
+        })
+      : [];
+  // Framings magnify no further than they did at the base card size.
+  const camera = useStageCamera(dur, caption, shots, stageBoxes, STAGE_ZOOM / g);
   return (
-    <Shell dur={dur} accent={ac} title={title} caption={caption} reveal0={0.1}>
+    <Shell dur={dur} accent={ac} title={title} caption={caption} reveal0={0.1} camera={camera}>
       {items.slice(0, -1).map((_, i) => (
         <Arrow key={i} from={[xs[i] + cardW / 2 + 0.05, y]} to={[xs[i + 1] - cardW / 2 - 0.05, y]} color={colors.edge} width={4} progress={appear(p, 0.1, 0.1 + w(0.15, 1))} />
       ))}
@@ -846,12 +1050,12 @@ export const FlowScene: React.FC<Base & { stages: { label: string; sub?: string;
             <div style={{ opacity: op }}>
               <Card x={xs[i]} y={y} w={cardW} h={cardH} accent={ac} glow={i === active ? 0.85 : 0} fontPx={labelSize}>
                 <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 6 }}>
-                  {st.icon ? <Icon name={st.icon} size={38} color={ac} /> : null}
+                  {st.icon ? <Icon name={st.icon} size={Math.round(38 * g)} color={ac} /> : null}
                   <div style={{ width: labelW, fontSize: labelSize, lineHeight: 1.15, textWrap: "balance", overflowWrap: "anywhere" }}>{st.label}</div>
                 </div>
               </Card>
             </div>
-            {st.sub ? <Caption x={xs[i]} y={y - cardH / 2 - 0.55} label={st.sub} color={colors.muted} size={27} width={subW} opacity={op} /> : null}
+            {st.sub ? <Caption x={xs[i]} y={y - cardH / 2 - 0.55} label={st.sub} color={colors.muted} size={subSize} width={subW} opacity={op} /> : null}
           </React.Fragment>
         );
       })}
@@ -990,10 +1194,6 @@ export const FootageScene: React.FC<MediaBase & {mediaDurationSeconds?: number}>
 // --- FigureScene: a real figure from the user's document ------------------- //
 
 type FigureCallout = { label: string; region?: string; box?: [number, number, number, number] };
-type Cam = { s: number; x: number; y: number };
-
-const clampN = (v: number, lo: number, hi: number): number => Math.max(lo, Math.min(hi, v));
-const lerpN = (a: number, b: number, t: number): number => a + (b - a) * t;
 
 /** Drop a leading "Fig. 2 —" from the caption: the credit line under the
  * figure already reads "Figure 2 · <document>". */
@@ -1062,27 +1262,12 @@ export const FigureScene: React.FC<
   const cardY = top + (bottom - top - groupH) / 2;
 
   // Camera: keyframes at each callout cue, eased over ~0.8 s.
-  const overview: Cam = { s: 1, x: 0, y: 0 };
-  const focusOn = ([bx, by, bw, bh]: [number, number, number, number]): Cam => {
-    const s = clampN(Math.min(0.78 / Math.max(bw, 0.01), 0.78 / Math.max(bh, 0.01)), 1, 2.4);
-    const cx = (bx + bw / 2) * imgW;
-    const cy = (by + bh / 2) * imgH;
-    return {
-      s,
-      x: clampN(imgW / 2 - cx * s, imgW - imgW * s, 0),
-      y: clampN(imgH / 2 - cy * s, imgH - imgH * s, 0),
-    };
-  };
-  const half = clampN(12 / dur, 0.015, 0.05);
+  const half = camHalf(dur);
   const anyBox = items.some((c) => c.box);
   const returnAt = anyBox ? Math.min(0.94, Math.max((starts[n - 1] ?? 0) + 0.16, 0.84)) : 2;
-  const keys = items.map((c, i) => ({ at: starts[i], cam: c.box ? focusOn(c.box) : overview }));
-  if (anyBox) keys.push({ at: returnAt, cam: overview });
-  let cam = overview;
-  for (const k of keys) {
-    const a = beat(p, k.at - half, k.at + half);
-    cam = { s: lerpN(cam.s, k.cam.s, a), x: lerpN(cam.x, k.cam.x, a), y: lerpN(cam.y, k.cam.y, a) };
-  }
+  const keys = items.map((c, i) => ({ at: starts[i], cam: c.box ? focusOn(c.box, imgW, imgH) : WIDE }));
+  if (anyBox) keys.push({ at: returnAt, cam: WIDE });
+  const cam = cameraAt(p, keys, half);
   const activeWeight = (i: number): number => {
     const end = i + 1 < n ? starts[i + 1] : returnAt;
     return beat(p, starts[i] - half, starts[i] + half) * (1 - beat(p, end - half, end + half));
@@ -1143,7 +1328,7 @@ export const FigureScene: React.FC<
               width: imgW,
               height: imgH,
               transformOrigin: "0 0",
-              transform: `translate(${cam.x}px, ${cam.y}px) scale(${cam.s})`,
+              transform: camTransform(cam),
             }}
           >
             <Img src={staticFile(src)} style={{ width: imgW, height: imgH, objectFit: "contain", display: "block" }} />
@@ -1539,8 +1724,22 @@ export const NetworkMapScene: React.FC<Base & { nodes: NetNode[]; links: NetLink
   const groups = Array.from(new Set(nodes.map((n) => n.group ?? "_")));
   const colorFor = (n: NetNode) => NET_GROUP_COLORS[groups.indexOf(n.group ?? "_") % NET_GROUP_COLORS.length] ?? ac;
   const nodeCue = (i: number) => cueOr(cues, i, 0.12 + (i * 0.6) / Math.max(1, nodes.length));
+  // As in DiagramScene: a node is framed with the already-shown nodes it links to.
+  const nodeRect = (n: NetNode): Rect => unitRect(n.x, n.y, 2.2, 0.95);
+  const shots: Shot[] = nodes.flatMap((n, i) => {
+    if (!cued(cues, i)) return [];
+    let rect = nodeRect(n);
+    for (const lk of links) {
+      const other = lk.a === n.id ? lk.b : lk.b === n.id ? lk.a : undefined;
+      if (other && byId[other] && nodeCue(indexOf[other]) <= nodeCue(i)) rect = unionRect(rect, nodeRect(byId[other]));
+    }
+    return [{ at: nodeCue(i), rect }];
+  });
+  // The glow of a lit card reaches ~30 px past it: a frame edge must clear it too.
+  const glowRect = (n: NetNode): Rect => [mx(n.x) - mu(1.1) - 30, my(n.y) - mu(0.475) - 30, mu(2.2) + 60, mu(0.95) + 60];
+  const camera = useStageCamera(dur, caption, shots, nodes.map((n, i) => ({ at: nodeCue(i), rect: glowRect(n) })));
   return (
-    <Shell dur={dur} accent={ac} title={title} caption={caption} reveal0={nodeCue(0)}>
+    <Shell dur={dur} accent={ac} title={title} caption={caption} reveal0={nodeCue(0)} camera={camera}>
       {links.map((lk, i) => {
         const a = byId[lk.a];
         const b = byId[lk.b];
@@ -1550,7 +1749,7 @@ export const NetworkMapScene: React.FC<Base & { nodes: NetNode[]; links: NetLink
         return <Arrow key={`l${i}`} from={[a.x, a.y]} to={[b.x, b.y]} color={colors.edge} width={3} progress={progress} opacity={0.8} />;
       })}
       {nodes.map((n, i) => {
-        const reveal = appear(p, nodeCue(i), nodeCue(i) + 0.1);
+        const reveal = appear(p, nodeCue(i), nodeCue(i) + w(0.1));
         return (
           <div key={n.id} style={{ opacity: reveal }}>
             <Card x={n.x} y={n.y} w={2.2} h={0.95} accent={colorFor(n)} glow={reveal * 0.8} fontPx={28}>

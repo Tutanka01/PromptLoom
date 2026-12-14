@@ -8,7 +8,7 @@ reste en `production_mode: "technical"`.
 
 | Mode | Moteur par defaut | Recherche | Captions | Promesse controlee |
 |---|---|---|---|---|
-| `technical` | configuration serveur | desactivee | `off` | explication technique |
+| `technical` | configuration serveur (Remotion par defaut) | desactivee | `off` | explication technique |
 | `editorial` | Remotion | activee | `full` | montage editorial anime |
 | `cinematic` | Remotion 60 fps | activee | `full` | video conduite par le mouvement |
 
@@ -208,3 +208,11 @@ reports/report.json
 
 `reports/report.json` inclut la configuration de production resolue, le nombre
 de sources, le plan de mouvement et le resultat final `delivery`.
+
+Il mesure aussi le rythme visuel sous `rhythm` (mesure, pas un gate), a partir
+des durees audio reelles (`audio/en/durations.json`) et des cues resolus :
+`scenes`, `scene_seconds_mean`/`scene_seconds_max`, `cues` (items reveles quand
+leur ancre est prononcee) et `change_interval_seconds_mean`/`_max`, l'intervalle
+entre deux changements visuels (frontiere de scene ou cue). Les cues non resolus
+et l'animation interne d'une scene ne sont pas comptes : les intervalles sont un
+majorant. En Manim, seules les frontieres de scene comptent.

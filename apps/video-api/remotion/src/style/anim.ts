@@ -12,6 +12,18 @@ const smooth = (t: number): number =>
   // Manim's default smooth() = 3t^2 - 2t^3 (smoothstep)
   t * t * (3 - 2 * t);
 
+/** 0 -> 1 across [from, to], clamped. Windows are built from narration cues
+ * and can collapse (a cue near the end of the scene): an empty or reversed
+ * window is a step at `from` instead of the Remotion error "inputRange must be
+ * strictly monotonically increasing", which fails the whole render. A
+ * non-finite bound (a missing cue) still throws, so the bug gets repaired. */
+const ramp = (p: number, from: number, to: number): number =>
+  !(Number.isFinite(from) && Number.isFinite(to) && to <= from)
+    ? interpolate(p, [from, to], [0, 1], { extrapolateLeft: "clamp", extrapolateRight: "clamp" })
+    : p >= from
+      ? 1
+      : 0;
+
 /**
  * Progress of a beat that animates over the window [from, to] of scene
  * progress, completing exactly at the cue `to` — mirroring play_until(to).
@@ -22,10 +34,7 @@ export const beat = (
   to: number,
   ease: Easing = "smooth",
 ): number => {
-  const raw = interpolate(p, [from, to], [0, 1], {
-    extrapolateLeft: "clamp",
-    extrapolateRight: "clamp",
-  });
+  const raw = ramp(p, from, to);
   return ease === "smooth" ? smooth(raw) : raw;
 };
 
@@ -40,23 +49,14 @@ export const dimAt = (
   until?: number,
 ): number => {
   if (until !== undefined && p >= until) {
-    return interpolate(p, [until - 0.04, until], [dim, 1], {
-      extrapolateLeft: "clamp",
-      extrapolateRight: "clamp",
-    });
+    return dim + (1 - dim) * ramp(p, until - 0.04, until);
   }
-  return interpolate(p, [at - 0.06, at], [1, dim], {
-    extrapolateLeft: "clamp",
-    extrapolateRight: "clamp",
-  });
+  return 1 + (dim - 1) * ramp(p, at - 0.06, at);
 };
 
 /** Fade-out at the very end of the scene (the trailing 0.7s FadeOut). */
 export const tailFade = (p: number, start = 0.97): number =>
-  interpolate(p, [start, 1], [1, 0], {
-    extrapolateLeft: "clamp",
-    extrapolateRight: "clamp",
-  });
+  1 - ramp(p, start, 1);
 
 /**
  * Narration-synced cue for item i. `cues` comes from props (resolved by the

@@ -22,6 +22,7 @@ import math
 import re
 from typing import Any
 
+from video_api import timing
 from video_api.schemas import LIGHT_REMOTION_THEMES, REMOTION_PALETTE, REMOTION_THEMES, RemotionBlueprint
 
 logger = logging.getLogger(__name__)
@@ -173,7 +174,7 @@ _PALETTE_LINE = (
     "- BulletScene:  { title: str, bullets: [str, ...(2-5)], icons?: [icon_name|null per bullet], caption?: str, accent?: \"#hex\" }\n"
     "- FormulaScene: { title: str, formulas: [latex_str, ...(1-3)], caption?: str }\n"
     "      latex example: \"f'(x) = \\\\lim_{h \\\\to 0} \\\\frac{f(x+h)-f(x)}{h}\" (escape backslashes for JSON)\n"
-    "- CodeScene:    { title: str, code: \"line1\\nline2\", lang: \"python|c|bash|tsx\", codeTitle?: str, caption?: str }\n"
+    "- CodeScene:    { title: str, code: \"line1\\nline2\", lang: \"python|c|cpp|bash|tsx|javascript|typescript|sql|rust|go|java|json|yaml\" (anything else is shown as plain text), codeTitle?: str, caption?: str }\n"
     "- PlotScene:    { title: str, expr: \"python expr in x, e.g. 0.18*x**2 or sin(x)\",\n"
     "                  xRange: [min,max], yRange?: [min,max] (omit to auto-fit the data), sweep?: bool, area?: bool, xLabel?: str, yLabel?: str, caption?: str }\n"
     "      SEVERAL curves on the same axes (supply & demand, compared functions) — use INSTEAD of expr:\n"
@@ -285,6 +286,8 @@ Rules:
   should appear (copy it verbatim, do not paraphrase). The renderer aligns the voiceover and reveals
   each item exactly when its anchor is spoken. For ComparisonScene, order anchors as all left items
   then all right items. Scenes with a single visual (TitleScene, CounterScene) may omit beats.
+  Spread the anchors over the whole narration: at most two sentences follow the last one.
+- On-screen labels stay around 7 words and never repeat a narration sentence.
 - Use Custom rarely, only when nothing in the palette fits.
 - Use ImageScene/FootageScene only when production_context.visuals.allow_stock is true and a real-world
   image adds meaning. Never use generic server-room B-roll while explaining an invisible mechanism.
@@ -491,10 +494,32 @@ def _as_str_list(value: Any) -> list[str]:
     return []
 
 
+# On-screen labels: the prompt asks for ~7 words; reject only clear sentences.
+# Scripts written without spaces (CJK, Thai) are measured in characters.
+_LABEL_MAX_WORDS = 12
+_LABEL_MAX_UNSPACED_CHARS = 20
+_UNSPACED_SCRIPT_RE = re.compile(r"[฀-๿぀-ヿ㐀-䶿一-鿿豈-﫿]")
+
+
+def _label_too_long(label: str) -> bool:
+    # Operators and numbers are not words: "a = b + c - d" is a short label.
+    words = [token for token in label.split() if any(ch.isalpha() for ch in token)]
+    return (
+        len(words) > _LABEL_MAX_WORDS
+        or len(_UNSPACED_SCRIPT_RE.findall(label)) > _LABEL_MAX_UNSPACED_CHARS
+    )
+
+
 def _bullets_from_narration(text: str, count: int = 3) -> list[str]:
-    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text) if s.strip()]
-    bullets = [_clip(s, 70).rstrip(" .,:;") for s in sentences[:count]]
-    return bullets or ["Key idea"]
+    """Last-resort labels when the model gave none: the opening words of each
+    sentence, never the whole sentence — the screen must not recite the voice."""
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+|(?<=[。！？])", text) if s.strip()]
+    bullets: list[str] = []
+    for sentence in sentences[:count]:
+        full = " ".join(sentence.rstrip(" .,:;!?。！？").split())
+        label = full[:10] if _UNSPACED_SCRIPT_RE.search(full) else " ".join(full.split()[:5])
+        bullets.append(label + ("…" if len(label) < len(full) else ""))
+    return [b for b in bullets if b] or ["Key idea"]
 
 
 def _norm_beats(value: Any) -> list[dict[str, str]]:
@@ -521,7 +546,7 @@ def _norm_beats(value: Any) -> list[dict[str, str]]:
     return out
 
 
-def _label_items(value: Any, fallback_label: str, narration: str) -> dict[str, Any]:
+def _label_items(value: Any, fallback_label: str) -> dict[str, Any]:
     """Coerce a comparison column into {label, items[<=5]}, tolerating LLM variants."""
     if isinstance(value, dict):
         label = _clip(value.get("label") or value.get("title") or fallback_label, 48) or fallback_label
@@ -530,7 +555,7 @@ def _label_items(value: Any, fallback_label: str, narration: str) -> dict[str, A
         label, items = fallback_label, _as_str_list(value)[:5]
     else:
         label, items = fallback_label, []
-    return {"label": label, "items": items or _bullets_from_narration(narration, 3)}
+    return {"label": label, "items": items}
 
 
 def _norm_cells(value: Any) -> list[dict[str, Any]]:
@@ -755,7 +780,7 @@ def _normalise_props(scene: dict[str, Any], degradations: list[str] | None = Non
     elif component == "BulletScene":
         bullets = _as_str_list(props.get("bullets"))[:5]
         if not bullets:
-            degrade("BulletScene without bullets — derived from narration sentences")
+            degrade("BulletScene without bullets — short labels cut from narration sentences")
             bullets = _bullets_from_narration(narration)
         props["bullets"] = bullets
         if props.get("icons") is not None:
@@ -793,20 +818,22 @@ def _normalise_props(scene: dict[str, Any], degradations: list[str] | None = Non
                 edge["label"] = _clip(edge["label"], 40)
         props["edges"] = edges
     elif component == "ComparisonScene":
-        if not isinstance(props.get("left"), (dict, list)) or not isinstance(props.get("right"), (dict, list)):
-            degrade("ComparisonScene missing a column — derived from narration")
-        props["left"] = _label_items(props.get("left"), "A", narration)
-        props["right"] = _label_items(props.get("right"), "B", narration)
+        for side, fallback_label in (("left", "A"), ("right", "B")):
+            column = _label_items(props.get(side), fallback_label)
+            if not column["items"]:
+                degrade(f"ComparisonScene {side} column without items — short labels cut from narration")
+                column["items"] = _bullets_from_narration(narration, 3)
+            props[side] = column
     elif component == "LayeredSystemScene":
         layers = _norm_records(props.get("layers"), ("label", "name", "title"), ("sub", "color"))
         if not layers:
-            degrade("LayeredSystemScene without layers — derived from narration")
+            degrade("LayeredSystemScene without layers — short labels cut from narration")
             layers = [{"label": b} for b in _bullets_from_narration(narration, 4)]
         props["layers"] = layers
     elif component == "TimelineScene":
         steps = _norm_records(props.get("steps"), ("label", "name", "title"), ("sub",), cap=48)
         if not steps:
-            degrade("TimelineScene without steps — derived from narration")
+            degrade("TimelineScene without steps — short labels cut from narration")
             steps = [{"label": b} for b in _bullets_from_narration(narration, 4)]
         props["steps"] = steps
     elif component == "TerminalScene":
@@ -828,7 +855,7 @@ def _normalise_props(scene: dict[str, Any], degradations: list[str] | None = Non
     elif component == "FlowScene":
         stages = _norm_records(props.get("stages"), ("label", "name", "title"), ("sub", "icon"), cap=40)
         if not stages:
-            degrade("FlowScene without stages — derived from narration")
+            degrade("FlowScene without stages — short labels cut from narration")
             stages = [{"label": b} for b in _bullets_from_narration(narration, 4)]
         props["stages"] = stages
     elif component == "BarChartScene":
@@ -866,7 +893,7 @@ def _normalise_props(scene: dict[str, Any], degradations: list[str] | None = Non
     elif component == "QuoteScene":
         quote = str(props.get("quote") or "").strip()
         if len(quote) < 3:
-            degrade("QuoteScene without a quote — fell back to a narration bullet list")
+            degrade("QuoteScene without a quote — fell back to short labels cut from narration")
             scene["component"] = "BulletScene"
             return {"title": title, "bullets": _bullets_from_narration(narration, 3)}
         out: dict[str, Any] = {"quote": _clip(quote, 240)}
@@ -1112,6 +1139,10 @@ def normalize_remotion_blueprint(data: Any, target_duration_seconds: int) -> dic
             or ""
         )
         scene["component"] = _normalise_component(scene.get("component"))
+        if scene.get("duration_seconds") is not None:
+            scene["duration_seconds"] = max(
+                8, min(timing.MAX_SCENE_SECONDS, round(_to_float(scene["duration_seconds"], 22.0)))
+            )
         scene["visual_intent"] = scene.get("visual_intent") or scene.get("visual") or scene.get("visual_description") or ""
         props = _normalise_props(scene, degradations)
         if isinstance(props.get("caption"), str):
@@ -1159,8 +1190,8 @@ Return ONLY one JSON object (no prose, no fences):
   "scenes": [
     {{ "key": "Scene1_HookEN", "title": "short scene title",
        "component": "<ComponentName>", "duration_seconds": <int>,
-       "goal": "the ONE idea this scene must make click (1-2 sentences)",
-       "visual_idea": "concrete, topic-specific visual plan (1-2 sentences)",
+       "goal": "the ONE idea this scene must make click (one clause, at most 12 words)",
+       "visual_idea": "concrete, topic-specific visual plan (one clause, at most 12 words)",
        "figure_id": "fig_NN (FigureScene only)",
        "source_ids": ["src_01"] }}
   ]
@@ -1209,14 +1240,17 @@ Component prop reference:
 Rules:
 - The narration is spoken aloud by a TTS voice: write natural, flowing sentences with a concrete
   example or analogy. Do not reference the screen ("as you can see"); the visual follows the words.
-- Open by linking to the previous scene's idea; end by leaning toward the next scene's idea.
+- Open by linking to the previous scene's idea; end with one short clause leaning toward the next.
 - Meet the word budget you are given — too few words and the scene is rejected.
 - Props must be COMPLETE and topic-specific: real formulas, real code, real labels. Never leave a
   list empty, never write filler like "example" or "value".
 - beats: one anchor per visual item, in display order (ComparisonScene: all left items then all
   right items). Copy each anchor verbatim from your narration — the renderer reveals the item when
   those words are spoken. Mention every visual item's content in the narration so anchors exist.
-- visual term limit: ~7 words per on-screen label; put detail in the narration, not the screen.
+- Spread the items over the WHOLE narration: the last item's anchor must be spoken in the final
+  third, otherwise the picture freezes while the voice goes on and the scene is rejected.
+- visual term limit: ~7 words per on-screen label (more than 10 is rejected); labels name the idea,
+  they never repeat a narration sentence. Put detail in the narration, not the screen.
 - ICONS: where the component supports them (BulletScene icons, DiagramScene nodes[].icon,
   FlowScene stages[].icon), pick a fitting name from this list (anything else is dropped):
   {", ".join(sorted(ICON_NAMES))}
@@ -1263,6 +1297,33 @@ _LIST_PROPS = {
 }
 
 
+# Narration (estimated at timing.ESTIMATION_WPM) allowed after the last reveal.
+LAST_ANCHOR_MAX_FROZEN_SECONDS = 12.5
+
+# Formulas are LaTeX, not labels: their length says nothing about recitation.
+_LABEL_LISTS = {
+    **{component: key for component, key in _LIST_PROPS.items() if component != "FormulaScene"},
+    "NetworkMapScene": "nodes",
+    "ZoomNarrativeScene": "canvas",
+    "FigureScene": "callouts",
+}
+
+
+def _screen_labels(component: str, props: dict[str, Any]) -> list[str]:
+    """Short texts a component draws as item labels (not titles or captions)."""
+    if component == "ComparisonScene":
+        items: list[Any] = []
+        for side in ("left", "right"):
+            value = props.get(side)
+            value = value.get("items") if isinstance(value, dict) else value
+            items += list(value) if isinstance(value, (list, tuple)) else []
+    else:
+        items = props.get(_LABEL_LISTS.get(component, ""))
+        if not isinstance(items, (list, tuple)):
+            return []
+    return [str(item.get("label") or "") if isinstance(item, dict) else str(item) for item in items]
+
+
 def _items_count(component: str, props: dict[str, Any]) -> int | None:
     """Number of cue-able visual items the component will display, or None."""
     if component == "BarChartScene" and props.get("series"):
@@ -1295,7 +1356,7 @@ def validate_scene_payload(scene: dict[str, Any]) -> list[str]:
     placeholders: missing/empty props, anchors that do not appear in the
     narration, and item/anchor count drift on multi-item components.
     """
-    from video_api.pipeline.beats import anchor_in_text
+    from video_api.pipeline.beats import anchor_position
 
     errors: list[str] = []
     component = str(scene.get("component") or "")
@@ -1361,15 +1422,53 @@ def validate_scene_payload(scene: dict[str, Any]) -> list[str]:
     elif component == "CounterScene":
         if props.get("value") is None:
             errors.append("CounterScene needs a real props.value")
+    elif component == "QuoteScene":
+        if len(str(props.get("quote") or "").strip()) < 3:
+            errors.append("QuoteScene needs props.quote, the statement shown on screen")
+    elif component == "SplitFocusScene":
+        if _norm_panel(props.get("left")) is None or _norm_panel(props.get("right")) is None:
+            errors.append(
+                "SplitFocusScene needs props.left and props.right, each a complete panel "
+                "{kind: code|plot|formula|bullets|terminal, ...kind props}"
+            )
+    elif component in {"ZoomNarrativeScene", "NetworkMapScene"}:
+        key = "canvas" if component == "ZoomNarrativeScene" else "nodes"
+        value = props.get(key)
+        if not isinstance(value, (list, tuple)) or len([v for v in value if isinstance(v, dict)]) < 2:
+            errors.append(f"props.{key} must list at least 2 real items for {component}")
+
+    # Fallback labels used to recite the narration; a model-written sentence
+    # on screen is the same defect.
+    for label in _screen_labels(component, props):
+        if _label_too_long(label):
+            errors.append(
+                f"on-screen label {label[:80]!r} is a sentence — keep each label to about 7 words "
+                "and let the narration carry the detail"
+            )
 
     beats = scene.get("beats") or []
     anchors = [
         str(b.get("anchor") if isinstance(b, dict) else b) for b in beats if b
     ]
+    positions: list[tuple[float, str]] = []
     for anchor in anchors:
-        if anchor and not anchor_in_text(narration, anchor):
+        position = anchor_position(narration, anchor) if anchor else None
+        if position is None:
             errors.append(
                 f"beat anchor {anchor!r} does not appear in the narration — copy it verbatim"
+            )
+        else:
+            positions.append((position, anchor))
+    # All items revealed early left the picture frozen for the rest of the scene.
+    if len(anchors) >= 2 and positions:
+        last, last_anchor = max(positions)
+        words_after = (1 - last) * timing.word_count(narration) - timing.word_count(last_anchor)
+        frozen = words_after / timing.ESTIMATION_WPM * 60
+        if frozen > LAST_ANCHOR_MAX_FROZEN_SECONDS:
+            errors.append(
+                f"the last visual item is revealed about {frozen:.0f}s before the narration ends, then "
+                "the picture stops changing — spread the anchors over the whole scene so the last "
+                f"item's anchor leaves at most {LAST_ANCHOR_MAX_FROZEN_SECONDS:.0f}s of narration after it"
             )
     expected = _items_count(component, props)
     if expected is not None and expected >= 2 and anchors:
@@ -1501,9 +1600,14 @@ def fake_remotion_blueprint(
     figures, the second scene shows the first one, so the FigureScene path is
     exercised end to end.
     """
-    from video_api.pipeline.llm import fake_blueprint  # deferred: avoid import cycle
+    from types import SimpleNamespace
 
-    base = fake_blueprint(prompt, theme, target_duration_seconds)
+    from video_api.pipeline.llm import fake_blueprint_fields  # deferred: avoid import cycle
+
+    target = int(target_duration_seconds or 240)
+    base = SimpleNamespace(
+        **fake_blueprint_fields(prompt, theme, target, timing.accepted_scene_count_range(target)[0])
+    )
     scenes: list[dict[str, Any]] = []
     last_index = len(base.scenes) - 1
     mode = str((production_context or {}).get("mode") or "technical")

@@ -215,3 +215,10 @@ def test_stale_job_reaper_never_fails_a_job_within_two_task_time_limits(monkeypa
     assert Settings(stale_job_hours=48).stale_job_reap_hours == 48
     # A GPU deployment with a 1 h limit keeps VIDEO_API_STALE_JOB_HOURS.
     assert Settings(task_time_limit_seconds=3600).stale_job_reap_hours == 6
+
+
+def test_remotion_is_the_default_render_engine(monkeypatch):
+    monkeypatch.delenv("VIDEO_API_RENDER_ENGINE", raising=False)
+    assert Settings().render_engine == "remotion"
+    monkeypatch.setenv("VIDEO_API_RENDER_ENGINE", "manim")
+    assert Settings().render_engine == "manim"

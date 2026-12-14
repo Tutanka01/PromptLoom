@@ -405,7 +405,7 @@ Dans Docker, Manim est deja installe dans l'image. `MANIM_USE_UV=0` evite de rel
 ### Moteur de rendu
 
 ```text
-VIDEO_API_RENDER_ENGINE=manim     # manim (defaut) | remotion
+VIDEO_API_RENDER_ENGINE=remotion  # remotion (defaut) | manim
 VIDEO_API_REMOTION_DIR=           # optionnel, defaut <repo>/apps/video-api/remotion
 ```
 
@@ -650,7 +650,8 @@ Les workspaces de jobs (`/data/jobs/<job_id>/`) sont supprimes automatiquement
 au-dela de `VIDEO_API_JOB_TTL_DAYS` (defaut 15 jours). Seuls les jobs terminaux
 sont concernes (`completed`, `cancelled`, `failed*`) ; la ligne en base est
 conservee pour l'historique, mais ses chemins d'artefacts sont remis a vide
-(les endpoints `download` / `report` renvoient alors un 404 propre).
+(`download` renvoie `410 Gone` avec un message explicite, `report` un 404 propre,
+et le statut n'annonce plus de `download_url`). Retention par defaut : 15 jours.
 
 Le balayage tourne a deux endroits, de facon idempotente :
 
@@ -665,6 +666,14 @@ balayages les purgent aussi.
 
 Mettre `VIDEO_API_JOB_TTL_DAYS=0` desactive completement la retention (les
 artefacts sont gardes indefiniment).
+
+## Securite du code genere
+
+Le code Manim/TSX ecrit par le LLM est controle par une liste noire statique et
+s'execute sans les variables d'environnement sensibles, mais il n'est pas isole du
+worker : il tourne sous le meme uid (root dans l'image) et peut lire `/proc/1/environ`.
+Ne pas exposer l'API a des prompts non fiables, surtout avec le moteur Manim ; une vraie
+isolation demande d'executer le code genere sous un uid distinct.
 
 ## Volumes
 

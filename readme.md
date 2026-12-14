@@ -94,8 +94,10 @@ seul, viser une autre API ou configurer l'authentification.
 - un navigateur pour le Studio; `curl` et Python 3 seulement si tu préfères
   passer par l'API.
 
-Le premier build est volontairement lourd. Les builds suivants réutilisent les
-couches Docker tant que les manifestes de dépendances ne changent pas.
+Le premier build est volontairement lourd (images de ~7,7 Go et ~11 Go ; plusieurs
+dizaines de minutes, estimation non chronométrée). Les builds suivants
+réutilisent les couches Docker tant que les manifestes de dépendances ne
+changent pas.
 
 ### 2. Configurer
 
@@ -118,8 +120,10 @@ restent de vraies étapes.
 La voix par défaut est Qwen3-TTS (8 langues), servie par le service `tts` de
 la stack : rien à configurer. Sans GPU NVIDIA elle tourne sur CPU : mesuré
 ~19× plus lent que le temps réel sur un Mac (~4 h pour 12 min de narration),
-avec un pic de ~5,5 Gio pour ce service ; le premier job télécharge ~4,5 Go de
-poids. Le GPU est le chemin rapide prévu, pas encore validé sur du vrai
+avec un pic de ~5,5 Gio pour ce service ; le premier job `standard` télécharge
+~4,5 Go de poids (le profil `draft` utilise Kokoro, pas ce service). Un `POST`
+sans `quality_profile` part en `standard` : mets `draft` pour une première
+vidéo. Le GPU est le chemin rapide prévu, pas encore validé sur du vrai
 matériel. Sur un hôte NVIDIA, ajoute une fois au `.env` :
 
 ```text
@@ -189,8 +193,10 @@ curl -L "http://localhost:8080/v1/videos/$JOB_ID/download" -o promptloom-demo.mp
 curl "http://localhost:8080/v1/videos/$JOB_ID/report"
 ```
 
-Le tutoriel [Première vidéo](docs/FIRST_VIDEO.md) explique chaque étape, les
-choix de moteur et les erreurs fréquentes.
+L'API et le Studio n'écoutent que sur `127.0.0.1` ; pour les ouvrir au réseau
+(avec `VIDEO_API_KEYS`), voir [Première vidéo](docs/FIRST_VIDEO.md#ouvrir-au-réseau).
+Le tutoriel [Première vidéo](docs/FIRST_VIDEO.md) est le parcours de référence :
+chaque étape, les choix de moteur et les erreurs fréquentes.
 
 ## Choisir son moteur vocal
 
@@ -227,8 +233,8 @@ silencieux.
 | `production_mode=technical` | Schémas, code, mathématiques, systèmes | Mode historique et prévisible. |
 | `production_mode=editorial` | Explication sourcée et plus narrative | Demande un fournisseur de recherche si la recherche est requise. |
 | `production_mode=cinematic` | Motion design Remotion à 60 fps | Plus coûteux en rendu et incompatible avec Manim. |
-| `render_engine=manim` | Diagrammes techniques, graphes, équations | Pipeline Python historique. |
-| `render_engine=remotion` | Compositions React et motion design | Utilise Node et Chrome headless dans le worker. |
+| `render_engine=remotion` *(défaut)* | Compositions React et motion design | Utilise Node et Chrome headless dans le worker. |
+| `render_engine=manim` | Diagrammes techniques, graphes, équations | Pipeline Python historique, sur demande explicite. |
 
 La plateforme est actuellement optimisée pour les sujets STEM. Son architecture
 est extensible, mais un nouveau domaine demande d'adapter les contrats
@@ -310,8 +316,9 @@ base locale.
 
 ## Sécurité avant exposition publique
 
-Par défaut, l'API locale est ouverte. Avant de l'exposer sur un réseau, configure
-`VIDEO_API_KEYS`, protège les secrets LLM/TTS, limite l'accès au volume des jobs
+Par défaut, l'API et le Studio n'écoutent que sur `127.0.0.1`, mais l'API est
+ouverte (sans clé). Pour les exposer (`VIDEO_API_BIND=0.0.0.0`,
+`STUDIO_BIND=0.0.0.0`), configure d'abord `VIDEO_API_KEYS`, protège les secrets LLM/TTS, limite l'accès au volume des jobs
 et configure `VIDEO_API_WEBHOOK_SECRET` si tu utilises les callbacks.
 
 ## Origine du projet

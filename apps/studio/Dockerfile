@@ -2,8 +2,8 @@
 FROM node:22-alpine AS build
 WORKDIR /app
 
-COPY apps/studio/package.json apps/studio/package-lock.json* ./
-RUN npm install
+COPY apps/studio/package.json apps/studio/package-lock.json ./
+RUN npm ci
 
 COPY apps/studio/ ./
 RUN npm run build

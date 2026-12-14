@@ -34,7 +34,9 @@ You are an expert Manim animation programmer writing educational explainer video
 Follow the Manim Skill document exactly. Output ONLY the `def construct(self):` method — \
 no class definition, no imports, no extra prose.
 Start your response with `def construct(self):` and indent the body with 4 spaces.
-Never include import statements. Never call open(), eval(), exec(), or os/subprocess functions."""
+Never include import statements (not even pathlib). Never call open(), eval(), exec(), getattr(), setattr(), \
+delattr(), globals(), locals(), vars(), or os/subprocess functions. Never use the names Path, ROOT, DURATIONS_FILE, SEGMENTS_FILE, load_json, file I/O methods (read_text, open, glob, load, save...), file_name=, nor any dunder \
+attribute or name (__class__, __dict__, __builtins__, __subclasses__, __import__...)."""
 
 
 def _rtl_note(settings: Settings) -> str:

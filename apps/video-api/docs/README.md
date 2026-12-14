@@ -15,7 +15,7 @@ Le but de cette application est de recevoir un prompt utilisateur, creer un job 
 - [Developer Guide](developer-guide.md): comment travailler sur le code, ajouter une etape ou changer le generateur.
 - [Operations](operations.md): variables d'environnement, Docker, tests, logs, volumes, depannage.
 - [LLM Contract](llm-contract.md): contrat attendu entre le worker et un endpoint compatible OpenAI.
-- [Remotion Engine](remotion-engine.md): moteur de rendu Remotion (`VIDEO_API_RENDER_ENGINE=remotion`), alternative a Manim partageant TTS/assemble/verify.
+- [Remotion Engine](remotion-engine.md): moteur de rendu Remotion, par defaut (`VIDEO_API_RENDER_ENGINE`, `manim` sur demande), partageant TTS/assemble/verify avec Manim ; regles de rythme des scenes.
 - [Production avancee](advanced-production.md): recherche sourcee, medias locaux, captions, motion design, son et gate anti-diaporama activables par requete.
 
 ## Principe important

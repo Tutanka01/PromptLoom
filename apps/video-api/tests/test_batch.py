@@ -195,3 +195,181 @@ def test_translate_remotion_blueprint_fake_round_trips_master() -> None:
     translated = LLMClient(Settings(fake_llm=True)).translate_remotion_blueprint(master, "es")
     assert translated.slug == master["slug"]
     assert [s.key for s in translated.scenes] == [s["key"] for s in master["scenes"]]
+
+
+# --- translation of long blueprints in scene groups ------------------------------
+
+import json as _json
+from types import SimpleNamespace as _NS
+
+from video_api.config import Settings as _Settings
+from video_api.pipeline.llm import LLMClient as _LLMClient, LLMConfigurationError
+
+
+def _translator(monkeypatch, settings, mutate=None):
+    """Real-LLM code path with a fake _complete that 'translates' by upper-casing
+    the narration (anchors too, so they stay verbatim)."""
+    llm = _LLMClient(settings)
+    monkeypatch.setattr(llm, "_build_client", lambda: None)
+    calls: list[dict] = []
+
+    def complete(_client, messages, **_kwargs):
+        request = _json.loads(messages[-1]["content"])
+        calls.append(request)
+        part = _json.loads(_json.dumps(request["blueprint"]))
+        for scene in part["scenes"]:
+            scene["narration"] = scene["narration"].upper()
+            for beat in scene.get("beats") or []:
+                beat["anchor"] = beat["anchor"].upper()
+        if "title" in part:
+            part["title"] = part["title"].upper()
+        if mutate is not None:
+            mutate(part, len(calls))
+        return _json.dumps(part)
+
+    monkeypatch.setattr(llm, "_complete", complete)
+    return llm, calls
+
+
+def test_long_remotion_translation_is_split_into_scene_groups(monkeypatch) -> None:
+    from video_api.pipeline.remotion_blueprint import fake_remotion_blueprint
+
+    master = fake_remotion_blueprint("Explain syscalls", "cs", 900).model_dump()
+    settings = _Settings(fake_llm=False, openai_api_key="k", llm_max_tokens=8000)
+    llm, calls = _translator(monkeypatch, settings)
+    translated = llm.translate_remotion_blueprint(master, "fr")
+
+    size = llm._scenes_per_call()
+    assert size == 6
+    assert len(calls) == -(-len(master["scenes"]) // size)
+    assert all(len(call["blueprint"]["scenes"]) <= size for call in calls)
+    assert translated.title == master["title"].upper()
+    assert [(s.key, s.component, len(s.beats)) for s in translated.scenes] == [
+        (s["key"], s["component"], len(s["beats"])) for s in master["scenes"]
+    ]
+    assert translated.scenes[5].narration == master["scenes"][5]["narration"].upper()
+
+
+def test_translation_group_that_drops_a_beat_is_retried(monkeypatch) -> None:
+    from video_api.pipeline.remotion_blueprint import fake_remotion_blueprint
+
+    master = fake_remotion_blueprint("Explain syscalls", "cs", 240).model_dump()
+
+    def drop_beat_once(part, call_number):
+        if call_number == 1:
+            part["scenes"][1]["beats"] = part["scenes"][1]["beats"][:-1]
+
+    settings = _Settings(fake_llm=False, openai_api_key="k", llm_max_tokens=8000, llm_parallel=1)
+    llm, calls = _translator(monkeypatch, settings, drop_beat_once)
+    translated = llm.translate_remotion_blueprint(master, "fr")
+    assert "keep exactly" in calls[1]["previous_attempt_errors"][0]
+    assert len(translated.scenes[1].beats) == len(master["scenes"][1]["beats"])
+
+
+def test_translation_that_keeps_changing_structure_fails_clearly(monkeypatch) -> None:
+    from video_api.pipeline.llm import fake_blueprint
+
+    master = fake_blueprint("Explain derivatives", "math", 240).model_dump()
+    master["scenes"] = [{**scene, "text": scene["text"]} for scene in master["scenes"]]
+
+    def drop_scene(part, _call_number):
+        part["scenes"] = part["scenes"][:-1]
+
+    llm, _ = _translator(monkeypatch, _Settings(fake_llm=False, openai_api_key="k"), drop_scene)
+    with pytest.raises(ValueError, match="translation into fr"):
+        llm.translate_blueprint(master, "fr")
+
+
+def test_invalid_translation_raises_instead_of_replanning(monkeypatch) -> None:
+    from video_api.pipeline.remotion_blueprint import fake_remotion_blueprint
+
+    master = fake_remotion_blueprint("Explain syscalls", "cs", 240).model_dump()
+
+    def overlong_title(part, _call_number):
+        part["title"] = "x" * 500  # translated header the schema refuses
+
+    llm, _ = _translator(monkeypatch, _Settings(fake_llm=False, openai_api_key="k"), overlong_title)
+    monkeypatch.setattr(llm, "repair_remotion_blueprint", lambda *a, **k: pytest.fail("re-planned"))
+    with pytest.raises(ValueError, match="translation into fr failed validation"):
+        llm.translate_remotion_blueprint(master, "fr")
+
+
+def test_translation_keeps_the_master_props_structure() -> None:
+    from video_api.pipeline.llm import _merge_remotion_translation
+
+    code = {
+        "key": "Scene3_CodeEN", "component": "CodeScene", "narration": "pthread demo",
+        "props": {"title": "pthread", "code": "pthread_join(t, NULL);", "lang": "c"}, "beats": [],
+    }
+    scene, hard, _ = _merge_remotion_translation(
+        code, {"narration": "démo pthread", "props": {"title": "Fils POSIX"}, "beats": []}
+    )
+    assert hard == []
+    assert scene["props"] == {"title": "Fils POSIX", "code": "pthread_join(t, NULL);", "lang": "c"}
+
+    figure = {
+        "key": "Scene4_FigEN", "component": "FigureScene", "narration": "the figure",
+        "props": {"figure_id": "fig_01", "callouts": [{"label": "cache", "x": 0.2}, {"label": "bus", "x": 0.7}]},
+        "beats": [],
+    }
+    candidate = {
+        "narration": "la figure",
+        "props": {"figure_id": "fig_99", "callouts": [{"label": "cache L1", "x": 0.9}, {"label": "bus"}]},
+        "beats": [],
+    }
+    scene, hard, _ = _merge_remotion_translation(figure, candidate)
+    assert hard == []
+    assert scene["props"] == {
+        "figure_id": "fig_01", "callouts": [{"label": "cache L1", "x": 0.2}, {"label": "bus", "x": 0.7}],
+    }
+
+
+def test_llm_call_budget_stops_the_job() -> None:
+    from video_api import llm_usage
+    from video_api.pipeline.llm import LLMCallBudgetExceeded, llm_call_budget
+
+    assert llm_call_budget(600) == 330  # 30 planned scenes
+    llm = _LLMClient(_Settings(fake_llm=False, openai_api_key="k"))
+    llm.call_budget = 2
+    ok = _NS(chat=_NS(completions=_NS(create=lambda **_k: _NS(
+        usage=None, choices=[_NS(message=_NS(content="{}"), finish_reason="stop")]
+    ))))
+    llm_usage.reset()
+    try:
+        for _ in range(2):
+            llm._complete(ok, [], temperature=0.2, json_mode=True, stage="blueprint_scenes")
+        with pytest.raises(LLMCallBudgetExceeded, match="budget exhausted: 2 calls"):
+            llm._complete(ok, [], temperature=0.2, json_mode=True, stage="blueprint_scenes")
+    finally:
+        llm_usage.reset()
+
+
+def test_truncated_and_refused_llm_responses_raise_clear_errors() -> None:
+    llm = _LLMClient(_Settings(fake_llm=False, openai_api_key="k", llm_max_tokens=100))
+
+    def client(create):
+        return _NS(chat=_NS(completions=_NS(create=create)))
+
+    truncated = client(lambda **_k: _NS(
+        usage=None, choices=[_NS(message=_NS(content='{"scenes": [{"na'), finish_reason="length")]
+    ))
+    with pytest.raises(ValueError, match="truncated at VIDEO_API_LLM_MAX_TOKENS=100"):
+        llm._complete(truncated, [], temperature=0.2, json_mode=True, stage="translate")
+
+    class Expired(Exception):
+        status_code = 401
+
+    def refuse(**_k):
+        raise Expired("API key expired")
+
+    with pytest.raises(LLMConfigurationError, match="OPENAI_API_KEY"):
+        llm._complete(client(refuse), [], temperature=0.2, json_mode=True, stage="blueprint")
+
+    class RateLimited(Exception):
+        status_code = 429
+
+    def throttle(**_k):
+        raise RateLimited("slow down")
+
+    with pytest.raises(RateLimited):
+        llm._complete(client(throttle), [], temperature=0.2, json_mode=True, stage="blueprint")

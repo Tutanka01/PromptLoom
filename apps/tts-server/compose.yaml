@@ -19,7 +19,8 @@ services:
       TTS_SERVER_CODEC_MODEL: ${TTS_SERVER_CODEC_MODEL:-OpenMOSS-Team/MOSS-Audio-Tokenizer}
       TTS_SERVER_CODEC_REVISION: ${TTS_SERVER_CODEC_REVISION:-3cd226ba2947efa357ef453bcad111b6eafba782}
       # Set to the immutable sha256 digest used by the deployment. If omitted,
-      # persistent CAS reuse is safely isolated to the current process boot.
+      # a constant identity is used: the cache survives restarts but is not
+      # isolated between image rebuilds.
       TTS_SERVER_IMAGE_DIGEST: ${TTS_SERVER_IMAGE_DIGEST:-}
       TTS_SERVER_API_KEYS: ${TTS_SERVER_API_KEYS:-}
       TTS_SERVER_DEVICE: ${TTS_SERVER_DEVICE:-auto}

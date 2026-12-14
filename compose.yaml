@@ -20,6 +20,11 @@ services:
     # with TTS_SERVER_API_KEYS set.
     ports: !override
       - "127.0.0.1:${TTS_SERVER_HOST_PORT:-8100}:8100"
+    # Same key as the worker's VIDEO_API_TTS_SERVER_API_KEY. Only the ROOT .env
+    # (or the shell) is read here: a key kept only in apps/video-api/.env reaches
+    # the worker but not this service, which would stay unauthenticated.
+    environment:
+      TTS_SERVER_API_KEYS: ${TTS_SERVER_API_KEYS:-${VIDEO_API_TTS_SERVER_API_KEY:-}}
 
 volumes:
   tts_data:

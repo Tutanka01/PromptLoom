@@ -41,7 +41,7 @@ status:
 	docker compose ps
 
 health:
-	@curl -fsS http://localhost:8080/healthz
+	@port="$$(docker compose port api 8080 | cut -d: -f2)"; curl -fsS "http://localhost:$$port/healthz"
 	@echo
 
 logs:

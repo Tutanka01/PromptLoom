@@ -68,7 +68,7 @@ Reponse (extrait) :
     "production_mode": "technical",
     "caption_mode": "off",
     "quality_profile": "standard",
-    "render_engine": "manim"
+    "render_engine": "remotion"
   }
 }
 ```
@@ -217,8 +217,10 @@ Champs :
   + controle de gel fatal.
   `final` = ancien nom, alias de `standard`.
 - `render_engine` optionnel : `manim` ou `remotion`. Sans valeur, le mode
-  `technical` conserve le moteur configure sur le serveur ; `editorial` et
+  `technical` conserve le moteur configure sur le serveur (Remotion par
+  defaut) ; `editorial` et
   `cinematic` choisissent Remotion. `cinematic` refuse explicitement Manim.
+  Le statut renvoie toujours le moteur effectivement utilise (resolu a la creation) ; `null` seulement pour un job cree avant ce champ.
 - `production_mode` optionnel : `technical` (compatibilite historique),
   `editorial` ou `cinematic`. Les deux modes avances activent par defaut la
   recherche et le gate anti-diaporama. Le mode cinematique rend Remotion en
@@ -278,6 +280,10 @@ curl -X POST http://localhost:8080/v1/videos \
 ```
 
 HTTP `202 Accepted` signifie que le job est accepte et execute en asynchrone.
+
+`503` si le broker de taches (Redis) est injoignable : la ligne creee passe en
+`failed_generation` (tous les jobs d'un batch) au lieu de rester `queued`. `503`
+aussi si `OPENAI_API_KEY` est vide ou vaut `change-me` sans `VIDEO_API_FAKE_LLM=1`.
 
 ## Documents sources (PDF)
 
@@ -475,8 +481,12 @@ curl 'http://localhost:8080/v1/videos?status=completed&limit=20&offset=0'
 ## `DELETE /v1/videos/{job_id}`
 
 Annule un job en file ou en cours. Le worker s'arrete a la prochaine frontiere
-d'etape (une sous-commande longue finit son etape en cours). `409` si le job
-est deja terminal.
+d'etape (une sous-commande longue finit son etape en cours). L'arret est cooperatif : le worker ne consulte le statut qu'entre deux etapes, donc un rendu en cours (plusieurs minutes) va a son terme avant l'arret, et la purge n'est possible qu'ensuite. Annuler le job
+primaire d'un batch fait echouer (`failed_generation`) les jobs secondaires encore
+en attente. Sur un job deja terminal, DELETE le purge (ligne en base + workspace).
+
+`?purge=true` sur un job actif est refuse avec `409` : annulez d'abord, puis
+supprimez. Les jobs `cancelled` ne sont jamais reecrits en `failed_stale` par le reaper.
 
 ```bash
 curl -X DELETE http://localhost:8080/v1/videos/<job_id>
@@ -512,6 +522,9 @@ Reponses possibles :
 - `200 OK`: MP4 disponible.
 - `404 Not Found`: job ou fichier introuvable.
 - `409 Conflict`: la video n'est pas encore prete.
+- `410 Gone`: la video a ete supprimee par la retention (`VIDEO_API_JOB_TTL_DAYS`,
+  15 jours par defaut apres la derniere mise a jour du job). `download_url` n'est
+  alors plus annonce dans le statut, meme si le statut reste `completed`.
 
 ## `GET /v1/videos/{job_id}/report`
 

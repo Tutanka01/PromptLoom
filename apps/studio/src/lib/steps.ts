@@ -43,16 +43,6 @@ const STATUS_TO_STAGE: Record<string, string> = {
   completed: "verify",
 };
 
-const TERMINAL = new Set<string>([
-  "completed",
-  "cancelled",
-  "failed_generation",
-  "failed_render",
-  "failed_quality",
-  "failed_visual_review",
-  "failed_stale",
-]);
-
 // Which stage a failure halts at, so the rail can show where it broke.
 const FAILURE_STAGE: Record<string, string> = {
   failed_generation: "script",
@@ -63,7 +53,8 @@ const FAILURE_STAGE: Record<string, string> = {
 };
 
 export function isTerminal(status: JobStatus): boolean {
-  return TERMINAL.has(status);
+  // Same rule as the backend's _is_terminal: any failed* status is terminal.
+  return status === "completed" || status === "cancelled" || status.startsWith("failed");
 }
 
 export function isFailed(status: JobStatus): boolean {

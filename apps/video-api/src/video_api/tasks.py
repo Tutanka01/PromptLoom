@@ -57,7 +57,15 @@ def _fan_out_batch(primary_job_id: str) -> None:
                 session.add(job)
             session.commit()
             for job in secondaries:
-                result = run_video_job.delay(job.id)
+                try:
+                    result = run_video_job.delay(job.id)
+                except Exception as exc:
+                    # Same handling as the API: no ghost `queued` row if the broker is down.
+                    logger.exception("worker.batch.fan_out.enqueue_failed job_id=%s", job.id)
+                    job.status = "failed_generation"
+                    job.error_message = f"could not enqueue job: task broker unavailable ({type(exc).__name__})"
+                    session.add(job)
+                    continue
                 job.celery_task_id = result.id
                 logger.info(
                     "worker.batch.fan_out batch_id=%s job_id=%s language=%s task_id=%s",

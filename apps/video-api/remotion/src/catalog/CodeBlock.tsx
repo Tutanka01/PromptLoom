@@ -2,7 +2,7 @@ import React, { useEffect, useState } from "react";
 import { continueRender, delayRender, interpolate, useCurrentFrame } from "remotion";
 import type { ThemedToken } from "shiki";
 import { createHighlighter, type Highlighter } from "shiki";
-import { alpha, colors, fonts } from "../style/tokens";
+import { alpha, colors, fonts, ON_DARK } from "../style/tokens";
 
 /**
  * Real syntax-highlighted, progressively-revealed code — the single biggest
@@ -20,7 +20,7 @@ const getHighlighter = (): Promise<Highlighter> => {
   if (!highlighterPromise) {
     highlighterPromise = createHighlighter({
       themes: ["github-dark"],
-      langs: ["c", "bash", "tsx", "python", "json"],
+      langs: ["c", "cpp", "bash", "tsx", "javascript", "typescript", "python", "json", "sql", "rust", "go", "java", "yaml"],
     });
   }
   return highlighterPromise;
@@ -44,8 +44,11 @@ export const CodeBlock: React.FC<{
     getHighlighter()
       .then((h) => {
         if (!active) return;
+        // A language Shiki has not loaded throws, which left an empty window:
+        // show it as plain text instead.
+        const wanted = lang.toLowerCase();
         const { tokens } = h.codeToTokens(code.replace(/\n+$/, ""), {
-          lang: lang as never,
+          lang: (h.getLoadedLanguages().includes(wanted) ? wanted : "text") as never,
           theme: "github-dark",
         });
         setLines(tokens);
@@ -58,8 +61,10 @@ export const CodeBlock: React.FC<{
   }, [code, lang, handle]);
 
   return (
+    // The window stays dark in every theme: ON_DARK keeps its text light.
     <div
       style={{
+        ...ON_DARK,
         background: "#0E1420",
         border: `1.5px solid ${alpha(accent, 0.33)}`,
         borderRadius: 16,

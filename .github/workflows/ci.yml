@@ -1,14 +1,14 @@
 name: CI
 
-# Solidité du pipeline. Concerne la branche main : on lance les contrôles aussi
+# Solidité du pipeline. Concerne les branches main et dev : on lance les contrôles aussi
 # bien sur les pull requests qui la ciblent (pour bloquer AVANT le merge) que sur
 # les push directs sur main (filet de sécurité après merge). Pour ne valider QUE
 # les push sur main, supprimer le bloc `pull_request:`.
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
   pull_request:
-    branches: [main]
+    branches: [main, dev]
 
 # Lecture seule : la CI n'a besoin d'aucun droit d'écriture sur le dépôt.
 permissions:
@@ -83,6 +83,26 @@ jobs:
         # Le moteur tourne en fake_engine : ni GPU ni torch.
         run: pytest -q tests
 
+  studio:
+    name: studio · typecheck
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/studio
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/studio/package-lock.json
+
+      - run: npm ci
+
+      - name: Typecheck
+        run: npm run lint
+
   compose:
     name: compose · validation
     runs-on: ubuntu-latest
@@ -94,3 +114,6 @@ jobs:
 
       - name: Valider la stack Compose tts-server
         run: docker compose -f apps/tts-server/compose.yaml config --quiet
+
+      - name: Valider la stack Compose racine avec l'override GPU
+        run: docker compose -f compose.yaml -f apps/tts-server/compose.gpu.yaml config --quiet

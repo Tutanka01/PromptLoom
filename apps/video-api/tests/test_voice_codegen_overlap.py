@@ -411,3 +411,42 @@ def test_a_voice_failure_a_rewrite_can_fix_still_goes_to_repair(
 
     assert pipeline.engine.repair_blueprint.call_count == 1
     assert runner.calls.count("voice.log") == 2
+
+
+def test_rejected_llm_credentials_fail_the_job_without_any_repair(tmp_path: Path, monkeypatch) -> None:
+    """A 401/403/404 from the provider cannot be repaired: no repair_blueprint
+    call, and the job error tells the user what to check."""
+    from video_api.pipeline.llm import LLMConfigurationError
+
+    pipeline, job_id, workspace = _overlap_pipeline(
+        tmp_path, monkeypatch, "job-llm-401", False, max_repairs=2
+    )
+    pipeline.engine.generate_blueprint.side_effect = LLMConfigurationError(
+        "The LLM provider refused the request (HTTP 401: API key expired). Check OPENAI_API_KEY"
+    )
+    with SessionLocal() as session:
+        job = session.get(VideoJob, job_id)
+        with pytest.raises(LLMConfigurationError, match="OPENAI_API_KEY"):
+            pipeline._run_with_repairs(session, job, workspace, _VoiceRunner(), workspace / "reports")
+    pipeline.engine.repair_blueprint.assert_not_called()
+    assert not (workspace / "attempt_0_error.txt").exists()
+
+
+def test_failed_translation_on_a_secondary_job_never_plans(tmp_path: Path, monkeypatch) -> None:
+    """Every attempt of a secondary batch job translates the master again; a
+    persistent failure fails the job without any planning or repair call."""
+    pipeline, job_id, workspace = _overlap_pipeline(
+        tmp_path, monkeypatch, "job-translate-fails", False, max_repairs=2
+    )
+    master = pipeline.engine.generate_blueprint.return_value.model_dump()
+    monkeypatch.setattr(pipeline, "_load_master_blueprint", lambda _s, _j: master)
+    pipeline.engine.translate_blueprint.side_effect = ValueError(
+        "translation into fr of scenes Scene1_HookEN..Scene6_RecapEN failed after 2 attempts"
+    )
+    with SessionLocal() as session:
+        job = session.get(VideoJob, job_id)
+        with pytest.raises(ValueError, match="translation into fr"):
+            pipeline._run_with_repairs(session, job, workspace, _VoiceRunner(), workspace / "reports")
+    assert pipeline.engine.translate_blueprint.call_count == 3
+    pipeline.engine.generate_blueprint.assert_not_called()
+    pipeline.engine.repair_blueprint.assert_not_called()

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import shutil
 import threading
 import time
 import traceback
@@ -22,11 +23,11 @@ from video_api.config import (
 )
 from video_api.db import SessionLocal
 from video_api.event_bus import publish_job_snapshot
-from video_api.models import VideoJob
+from video_api.models import VideoJob, is_terminal
 from video_api.pipeline.commands import CommandExecutionError, CommandRunner
 from video_api.pipeline.engine import make_engine
 from video_api.pipeline.editorial import MotionQualityError, write_editorial_artifacts
-from video_api.pipeline.llm import LLMClient
+from video_api.pipeline.llm import LLMClient, LLMConfigurationError, llm_call_budget
 from video_api.pipeline.verify import verify_mp4
 from video_api.pipeline.visual_review import SCENE_MIN_SCORE, VisualReviewer
 from video_api.pipeline.substep import (
@@ -144,7 +145,8 @@ class VideoPipeline:
         fresh_status = session.execute(
             select(VideoJob.status).where(VideoJob.id == job.id)
         ).scalar_one_or_none()
-        if fresh_status == "cancelled":
+        # A vanished row (purged after a cancel) is a cancellation too.
+        if fresh_status is None or fresh_status == "cancelled":
             session.rollback()
             raise JobCancelled()
         job.status = status
@@ -319,6 +321,11 @@ class VideoPipeline:
             job = session.get(VideoJob, job_id)
             if job is None:
                 raise RuntimeError(f"job not found: {job_id}")
+            # A task can be delivered for a job that was cancelled or failed meanwhile
+            # (broker reply lost after publish, batch abort vs fan-out race): never run it.
+            if is_terminal(job.status):
+                logger.warning("job.skipped_terminal job_id=%s status=%s", job_id, job.status)
+                return job.status
             llm_usage.reset()
             self._apply_profile(getattr(job, "quality_profile", None))
             self._apply_production_config(getattr(job, "production_config", None))
@@ -357,6 +364,11 @@ class VideoPipeline:
                 self._notify_terminal(session, job)
                 return job.status
             except JobCancelled:
+                if session.execute(select(VideoJob.id).where(VideoJob.id == job_id)).first() is None:
+                    # Row purged while we were running: leave no orphan workspace behind.
+                    logger.info("job.cancelled_purged job_id=%s", job_id)
+                    shutil.rmtree(workspace, ignore_errors=True)
+                    return "cancelled"
                 logger.info("job.cancelled job_id=%s step=%s", job_id, job.current_step)
                 self._notify_terminal(session, job)
                 return "cancelled"
@@ -367,7 +379,7 @@ class VideoPipeline:
                 elif "verify" in current_step:
                     failure_status = "failed_quality"
                 elif current_step in {
-                    "researching", "reading_document", "planning", "asset_acquisition", "motion_preflight",
+                    "researching", "reading_document", "planning", "translating", "asset_acquisition", "motion_preflight",
                     "materializing_sources", "static_validation",
                 } or current_step.startswith("repairing"):
                     failure_status = "failed_generation"
@@ -520,10 +532,15 @@ class VideoPipeline:
         research: Any | None = None,
     ) -> None:
         last_error: Exception | None = None
+        last_error_step = ""
         blueprint_data: dict | None = None
         # Set when a failing attempt had to drain a background voice run; read
         # and cleared by the repair handler below.
         self._repair_voice_drain_seconds: float | None = None
+        # Counted by llm_usage over the whole job, every attempt included.
+        self.llm.call_budget = llm_call_budget(
+            job.target_duration_seconds or self.settings.default_target_duration_seconds
+        )
         max_attempts = self.settings.max_repair_attempts + 1
         for attempt in range(max_attempts):
             try:
@@ -534,30 +551,37 @@ class VideoPipeline:
                     self.settings.max_repair_attempts,
                 )
                 self._set_attempt_state(session, job, attempt, max_attempts)
-                if attempt == 0:
-                    master = self._load_master_blueprint(session, job)
-                    if master is not None:
-                        # Secondary job of a multi-language batch: translate the
-                        # primary's validated master instead of regenerating, so
-                        # every language shares identical content and structure.
-                        self._update(session, job, "planning", 5, "translating")
-                        logger.info(
-                            "job.translate.start job_id=%s batch_id=%s language=%s",
-                            job.id,
-                            job.batch_id,
-                            job.language,
+                master = self._load_master_blueprint(session, job)
+                if master is not None:
+                    # Secondary job of a multi-language batch: translate the
+                    # primary's validated master instead of regenerating, so
+                    # every language shares identical content and structure.
+                    # A failed attempt translates the master again — a repair
+                    # would re-plan different content in this language.
+                    if attempt:
+                        self._set_attempt_state(
+                            session, job, attempt, max_attempts,
+                            last_repair_reason=f"{type(last_error).__name__}: {last_error}",
                         )
-                        blueprint = self.engine.translate_blueprint(master, job.language)
-                    else:
-                        self._update(session, job, "planning", 5, "planning")
-                        blueprint = self.engine.generate_blueprint(
-                            job.prompt,
-                            job.theme,
-                            job.target_duration_seconds,
-                            job.language,
-                            self.production_options.model_dump(),
-                            self._research_context(research),
-                        )
+                    self._update(session, job, "planning", 5, "translating")
+                    logger.info(
+                        "job.translate.start job_id=%s batch_id=%s language=%s attempt=%d",
+                        job.id,
+                        job.batch_id,
+                        job.language,
+                        attempt,
+                    )
+                    blueprint = self.engine.translate_blueprint(master, job.language)
+                elif attempt == 0:
+                    self._update(session, job, "planning", 5, "planning")
+                    blueprint = self.engine.generate_blueprint(
+                        job.prompt,
+                        job.theme,
+                        job.target_duration_seconds,
+                        job.language,
+                        self.production_options.model_dump(),
+                        self._research_context(research),
+                    )
                 else:
                     self._update(session, job, "repairing", 45, f"repairing_attempt_{attempt}")
                     blueprint = None
@@ -570,7 +594,7 @@ class VideoPipeline:
                         repair_scenes = getattr(self.engine, "repair_scenes", None)
                         if repair_scenes is not None and blueprint_data:
                             try:
-                                blueprint = repair_scenes(blueprint_data, last_error.result)
+                                blueprint = repair_scenes(blueprint_data, last_error.result, job.language)
                                 if blueprint is not None:
                                     logger.info("job.repair.scene_level job_id=%s", job.id)
                             except Exception as repair_exc:
@@ -599,6 +623,7 @@ class VideoPipeline:
                             self.production_options.model_dump(),
                             self._research_context(research),
                             target=job.target_duration_seconds,
+                            keep_narration=not _repair_may_change_narration(last_error, last_error_step),
                         )
                 # Never allow an LLM to invent provenance identifiers. Fake
                 # mode attaches its deterministic fixture so advanced smoke
@@ -803,6 +828,7 @@ class VideoPipeline:
                     )
 
                 cued_scenes = 0
+                cues_by_key: dict[str, list[float | None]] = {}
                 subtitle_files: dict[str, str] = {}
                 subtitle_cues = 0
                 # "skipped" when the engine has no alignment stage; "ok"/"failed"
@@ -820,8 +846,8 @@ class VideoPipeline:
                         from video_api.pipeline.captions import write_subtitles
 
                         align_segments(video_dir, device=self.settings.align_device)
-                        cued = resolve_cues(video_dir, blueprint)
-                        cued_scenes = len(cued)
+                        cues_by_key = resolve_cues(video_dir, blueprint)
+                        cued_scenes = len(cues_by_key)
                         # Subtitles are opt-in per request: `captions: "off"` ships
                         # a clean video with no burned-in track AND no .srt/.vtt.
                         # Alignment/beats above still run — they drive the visual
@@ -837,7 +863,7 @@ class VideoPipeline:
                         logger.info(
                             "job.align.done job_id=%s scenes_with_cues=%d caption_mode=%s subtitle_cues=%d",
                             job.id,
-                            len(cued),
+                            cued_scenes,
                             self.settings.caption_mode,
                             subtitle_cues,
                         )
@@ -951,6 +977,7 @@ class VideoPipeline:
                 if visual_review_result is not None:
                     final_report["visual_review"] = json.loads(visual_review_result.model_dump_json())
                 final_report["quality"] = _quality_summary(blueprint, video_dir, cued_scenes)
+                final_report["rhythm"] = _visual_rhythm(blueprint, video_dir, cues_by_key)
                 final_report["quality_profile"] = self.quality_profile
                 final_report["production"] = self.production_options.model_dump()
                 # Requested vs used palette: with "auto" this is where the LLM's
@@ -1028,6 +1055,7 @@ class VideoPipeline:
                 if _is_terminal_abort(exc):
                     raise
                 last_error = exc
+                last_error_step = job.current_step or ""
                 attempt_report = workspace / f"attempt_{attempt}_error.txt"
                 drained = self._repair_voice_drain_seconds
                 self._repair_voice_drain_seconds = None
@@ -1125,10 +1153,24 @@ def _is_terminal_abort(exc: Exception) -> bool:
     """True for the failures that end the job without a repair attempt: a user
     cancel, Celery's soft time limit — retrying the full pipeline would just
     hit the hard kill, and a cancelled job must not be "repaired" either — and
-    a TTS server that is unreachable, refuses, fails or loses the voice batch."""
+    a TTS server that is unreachable, refuses, fails or loses the voice batch,
+    and an LLM provider that rejects the key, the permission or the model."""
     return (
-        isinstance(exc, (JobCancelled, VoiceInfrastructureError))
+        isinstance(exc, (JobCancelled, VoiceInfrastructureError, LLMConfigurationError))
         or type(exc).__name__ == "SoftTimeLimitExceeded"
+    )
+
+
+def _repair_may_change_narration(exc: Exception | None, step: str) -> bool:
+    """Narration or duration failures (invalid blueprint, final video too short
+    or frozen, visual review, component mix) may rewrite narration. Any other
+    failure (scene code, render, voice, assembly) keeps it word for word, so the
+    repair cannot drift the content or invalidate cached voice segments."""
+    return (
+        isinstance(exc, (VisualReviewError, MotionQualityError))
+        or step in {"planning", "translating"}
+        or step.startswith("repairing")
+        or "verify" in step
     )
 
 
@@ -1190,6 +1232,42 @@ def _timings_from_marks(marks: list[tuple[str, float]]) -> dict:
         durations[step] = round(durations.get(step, 0.0) + (ended - started), 2)
     total = round(marks[-1][1] - marks[0][1], 2) if len(marks) >= 2 else 0.0
     return {"steps_seconds": durations, "total_seconds": total}
+
+
+def _visual_rhythm(
+    blueprint: Any, video_dir: Path, cues_by_key: dict[str, list[float | None]]
+) -> dict | None:
+    """How often the picture changes, from the real per-scene audio durations.
+
+    A visual change is a scene boundary or a narration-resolved cue (an item
+    revealed when its anchor is spoken). Unresolved cues and motion inside a
+    scene are not counted, so the gaps are an upper bound. A measure, not a gate.
+    """
+    try:
+        durations = json.loads((video_dir / "audio" / "en" / "durations.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    scene_seconds: list[float] = []
+    changes = [0.0]
+    for scene in blueprint.scenes:
+        seconds = float(durations.get(scene.key) or 0.0)
+        if seconds <= 0:
+            continue
+        start = changes[-1]
+        changes += [start + cue * seconds for cue in cues_by_key.get(scene.key) or [] if cue is not None]
+        changes.append(start + seconds)
+        scene_seconds.append(seconds)
+    if not scene_seconds:
+        return None
+    gaps = [later - earlier for earlier, later in zip(changes, changes[1:])]
+    return {
+        "scenes": len(scene_seconds),
+        "scene_seconds_mean": round(sum(scene_seconds) / len(scene_seconds), 1),
+        "scene_seconds_max": round(max(scene_seconds), 1),
+        "cues": len(changes) - 1 - len(scene_seconds),
+        "change_interval_seconds_mean": round(sum(gaps) / len(gaps), 1),
+        "change_interval_seconds_max": round(max(gaps), 1),
+    }
 
 
 def _quality_summary(blueprint: Any, video_dir: Path, cued_scenes: int) -> dict:

@@ -472,6 +472,7 @@ def test_materialize_writes_contract(tmp_path) -> None:
     assert 'PUBLIC_DIR="${VIDEO_DIR}/remotion_public"' in render
     assert '--public-dir="${PUBLIC_DIR}"' in render
     assert '${REMOTION_DIR}/public' not in render
+    assert "unset \"$name\"" in render and "*KEY*" in render
     subprocess.run(["bash", "-n", str(video_dir / "render_en.sh")], check=True)
     public_jobs = list((video_dir / "remotion_public" / "job-assets").iterdir())
     assert len(public_jobs) == 1
@@ -740,6 +741,72 @@ def test_remotion_project_typechecks() -> None:
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+_ANIM_CHECK = r"""
+const ts = require("typescript"), fs = require("fs"), assert = require("assert");
+require.extensions[".ts"] = (m, f) => m._compile(ts.transpileModule(fs.readFileSync(f, "utf8"),
+  { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } }).outputText, f);
+const a = require("./src/style/anim.ts"), c = require("./src/style/camera.ts");
+// Windows built from late cues collapse or reverse: a step, never a throw.
+assert.strictEqual(a.beat(0.95, 0.96, 0.95), 0);
+assert.strictEqual(a.appear(0.97, 0.96, 0.96), 1);
+assert.strictEqual(a.tailFade(1, 1), 0);
+// A missing cue (NaN / undefined bound) must still throw, so the scene is repaired.
+assert.throws(() => a.beat(0.5, NaN, 0.6));
+assert.throws(() => a.appear(0.5, undefined, 0.6));
+// A palette camera move lasts 0.8 s whatever the scene length.
+for (const dur of [900, 9000]) assert.ok(Math.abs(c.moveHalf(dur, 30) * 2 * dur - 24) < 1e-9);
+// Cue camera: wide below two shots; zoom bounded; ends on the wide shot.
+const stage = { width: 1920, top: 116, bottom: 1016 };
+assert.deepStrictEqual(c.followShots([{ at: 0.5, rect: [0, 300, 100, 100] }], [], 1800, 30, stage, 2.2), []);
+for (const cues of [[0.1, 0.3, 0.5], [0.86, 0.87, 0.88], [0.5, 0.2, 0.95, 0.99]]) {
+  const shots = cues.map((at, i) => ({ at, rect: [100 + 500 * i, 400, 200, 120] }));
+  const keys = c.followShots(shots, shots, 1800, 30, stage, 2.2);
+  assert.ok(keys.length >= 1);
+  assert.deepStrictEqual(keys[keys.length - 1].cam, c.WIDE);
+  for (let p = 0; p <= 1; p += 0.01) {
+    const cam = c.cameraAt(p, keys, c.camHalf(1800));
+    assert.ok(cam.s >= 1 && cam.s <= 2.2, JSON.stringify(cam));
+  }
+}
+// A lone small box near the top edge is centred in the band, never cut.
+const lone = c.frameSubject([800, 130, 300, 120], [[800, 130, 300, 120]], stage, 2.2);
+assert.ok(Math.abs(lone.x + lone.s * 950 - 960) < 1 && Math.abs(lone.y + lone.s * (190 - 116) - 450) < 1, JSON.stringify(lone));
+// A neighbour the frame would cross is either fully in or fully out.
+const boxes = [[800, 500, 300, 120], [1180, 500, 300, 120]];
+const cam = c.frameSubject(boxes[0], boxes, stage, 2.2);
+const view = [-cam.x / cam.s, stage.top - cam.y / cam.s, 1920 / cam.s, 900 / cam.s];
+for (const b of boxes) {
+  const inX = b[0] >= view[0] && b[0] + b[2] <= view[0] + view[2];
+  const outX = b[0] >= view[0] + view[2] || b[0] + b[2] <= view[0];
+  assert.ok(cam.s === 1 || inX || outX, JSON.stringify({ cam, b }));
+}
+// Wide shot: sparse content is enlarged (bounded) and stays whole in view;
+// content that already spans the band keeps the identity camera.
+const few = [[700, 400, 500, 70], [700, 500, 500, 70]];
+const base = c.baseShot(few, stage);
+const bv = [-base.x / base.s, stage.top - base.y / base.s, 1920 / base.s, 900 / base.s];
+assert.ok(base.s > 1.3 && base.s <= 1.7, JSON.stringify(base));
+for (const b of few) assert.ok(b[0] >= bv[0] && b[1] >= bv[1] && b[0] + b[2] <= bv[0] + bv[2] && b[1] + b[3] <= bv[1] + bv[3]);
+assert.strictEqual(c.baseShot([[60, 400, 1800, 200]], stage), c.WIDE);
+// Framings start from it and the scene ends on it.
+const fewShots = few.map((rect, i) => ({ at: 0.2 + 0.4 * i, rect }));
+const fk = c.followShots(fewShots, fewShots, 1800, 30, stage, 2.2, base);
+assert.deepStrictEqual(fk[fk.length - 1].cam, base);
+for (const k of fk) assert.ok(k.cam.s >= base.s, JSON.stringify(k));
+"""
+
+
+def test_remotion_cue_windows_never_throw() -> None:
+    """A cue near the end of a scene used to build a decreasing interpolation
+    range, which makes Remotion throw and fails the whole render."""
+    import shutil
+
+    if shutil.which("node") is None or not (REMOTION_DIR / "node_modules" / "typescript").exists():
+        pytest.skip("Node toolchain / node_modules not available")
+    result = subprocess.run(["node", "-e", _ANIM_CHECK], cwd=REMOTION_DIR, capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 # --------------------------------------------------------------------------- #
 # Engine selection
 # --------------------------------------------------------------------------- #
@@ -750,15 +817,16 @@ def test_make_engine_selects_remotion() -> None:
     assert engine.name == "remotion"
 
 
-def test_make_engine_defaults_to_manim() -> None:
+def test_make_engine_selects_manim_on_request() -> None:
     settings = Settings(repo_root=REPO_ROOT, render_engine="manim")
     engine = make_engine(settings, LLMClient(settings))
     assert isinstance(engine, ManimEngine)
 
 
-def test_make_engine_unknown_falls_back_to_manim() -> None:
-    settings = Settings(repo_root=REPO_ROOT, render_engine="bogus")
-    assert isinstance(make_engine(settings, LLMClient(settings)), ManimEngine)
+def test_make_engine_unknown_or_empty_falls_back_to_remotion() -> None:
+    for value in ("bogus", ""):
+        settings = Settings(repo_root=REPO_ROOT, render_engine=value, fake_llm=True)
+        assert isinstance(make_engine(settings, LLMClient(settings)), RemotionEngine)
 
 
 def test_readable_colours_untouched_and_theme_tokens_pass_through() -> None:

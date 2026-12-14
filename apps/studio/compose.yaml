@@ -4,7 +4,8 @@ services:
       context: ../..
       dockerfile: apps/studio/Dockerfile
     ports:
-      - "${STUDIO_PORT:-3000}:80"
+      # Loopback by default; STUDIO_BIND=0.0.0.0 opens it (needs VIDEO_API_KEYS).
+      - "${STUDIO_BIND:-127.0.0.1}:${STUDIO_PORT:-3000}:80"
     depends_on:
       api:
         condition: service_healthy

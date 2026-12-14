@@ -34,6 +34,7 @@ from pathlib import Path
 from video_api.config import Settings
 from video_api.languages import text_direction
 from video_api.pipeline.assets import LOCAL_MEDIA_COMPONENTS
+from video_api.pipeline.manim_render import _SECRET_NAME_PARTS
 from video_api.pipeline.materialize import _assemble_script, slugify
 from video_api.pipeline.voice import prune_stale_audio, voice_signature
 from video_api.schemas import RemotionBlueprint
@@ -199,6 +200,7 @@ def _render_script(
     # The per-job entry imports `../jobScenes/<entry_id>/index`; the heredoc below
     # writes that entry verbatim (it contains no shell metacharacters).
     entry_body = _entry_tsx(entry_id, fps)
+    secret_pattern = "|".join(f"*{part}*" for part in _SECRET_NAME_PARTS)
     return f'''#!/usr/bin/env bash
 set -euo pipefail
 
@@ -243,7 +245,13 @@ cat > "${{ENTRY_DIR}}/${{ENTRY_ID}}.tsx" <<'REMOTION_ENTRY_EOF'
 
 # 3. Render (silent). verify checks 1920x1080 + render_fps only on the final (scale=1) pass.
 mkdir -p final
-( cd "${{REMOTION_DIR}}" && npx --no-install remotion render \\
+( cd "${{REMOTION_DIR}}"
+  # The bundle runs LLM-written TSX: drop the secrets inherited from the worker
+  # (same name filter as manim_render.clean_env).
+  for name in $(compgen -e); do
+    case "$(printf %s "$name" | tr a-z A-Z)" in {secret_pattern}) unset "$name" ;; esac
+  done
+  npx --no-install remotion render \\
     "src/entries/${{ENTRY_ID}}.tsx" Video \\
     "${{VIDEO_DIR}}/{silent}" \\
     --props="${{VIDEO_DIR}}/video.json" \\

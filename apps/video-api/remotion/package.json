@@ -9,9 +9,6 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@remotion/google-fonts": "4.0.400",
-    "@remotion/shapes": "4.0.400",
-    "@remotion/transitions": "^4.0.400",
     "@types/katex": "^0.16.7",
     "katex": "^0.16.11",
     "lucide-react": "^1.17.0",

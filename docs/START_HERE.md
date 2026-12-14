@@ -82,9 +82,9 @@ des commandes exécutées et des critères de livraison.
 | Besoin | Configuration conseillée |
 | --- | --- |
 | Vérifier la mécanique sans endpoint LLM | `VIDEO_API_FAKE_LLM=1`, profil `draft`. |
-| Premier essai réel en anglais ou français | LLM réel, `VIDEO_API_VOICE_ENGINE=kokoro`, `quality_profile=draft`. |
+| Premier essai réel en anglais ou français | LLM réel, `quality_profile=draft` (force déjà Kokoro, aucun réglage de voix). |
 | Une langue autre que EN/FR | Le défaut `qwen3-remote` (8 langues); l'arabe demande `moss-remote`, `moss` ou `openai`. |
-| Vidéo technique finale | `technical` + `standard`, Manim ou Remotion. |
+| Vidéo technique finale | `technical` + `standard` (Remotion par défaut, Manim sur demande). |
 | Vidéo narrative avec sources | `editorial`, fournisseur Tavily/Exa configuré. |
 | Motion design avancé | `cinematic`, Remotion, recherche disponible. |
 | Plusieurs langues, même contenu | `languages: ["fr", "en", "es"]`. |
@@ -103,7 +103,10 @@ des commandes exécutées et des critères de livraison.
   pas dans `videos/`.
 - `docker compose down` conserve les données. `docker compose down -v` les
   supprime.
-- L'API est ouverte par défaut : configure `VIDEO_API_KEYS` avant exposition.
+- L'API et le Studio n'écoutent que sur `127.0.0.1`. L'API est ouverte tant que
+  `VIDEO_API_KEYS` est vide : configure-la avant de lier à `0.0.0.0`
+  (`VIDEO_API_BIND`, voir [Première vidéo](FIRST_VIDEO.md#ouvrir-au-réseau)).
+- Sans `quality_profile`, un job part en `standard` (Qwen3, des heures sur CPU).
 
 ## Définition d'un onboarding réussi
 

@@ -18,7 +18,6 @@ const SUGGESTED = [
   "asset_manifest.json",
   "motion_plan_report.json",
   "logs/render-final.log",
-  "logs/render-low.log",
 ];
 
 const isImage = (p: string) => /\.(png|jpe?g|webp|gif)$/i.test(p);

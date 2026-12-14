@@ -10,15 +10,32 @@ import subprocess
 import sys
 from pathlib import Path
 
+from video_api.pipeline.manim_render import clean_env
 from video_api.schemas import CLASS_KEY_RE
 
 
 logger = logging.getLogger(__name__)
 
 
-_FORBIDDEN_CALLS = frozenset({"eval", "exec", "__import__", "compile", "open", "breakpoint", "input"})
+_FORBIDDEN_CALLS = frozenset({"eval", "exec", "__import__", "compile", "open", "breakpoint", "input", "getattr", "setattr", "delattr", "globals", "locals", "vars"})
 _FORBIDDEN_ATTRS = frozenset({"system", "popen", "run", "call", "Popen", "check_output", "check_call"})
 _FORBIDDEN_MODULES = frozenset({"os", "sys", "subprocess", "socket", "urllib", "requests", "httpx", "importlib", "ctypes", "shutil", "pickle", "shelve"})
+# Path objects (ROOT & co) and file readers are pre-imported by the module template,
+# so banning the imports is not enough: block the objects and the I/O methods too.
+_FORBIDDEN_NAMES = frozenset(
+    {"Path", "pathlib", "ROOT", "DURATIONS_FILE", "SEGMENTS_FILE", "load_json", "ImageMobject", "SVGMobject"}
+)
+_FORBIDDEN_IO_ATTRS = frozenset(
+    {
+        "read_text", "read_bytes", "write_text", "write_bytes", "open", "iterdir", "glob", "rglob",
+        "rename", "unlink", "fromfile", "tofile", "loadtxt", "genfromtxt", "load", "save", "savetxt",
+        "savez", "add_sound",
+    }
+)
+# shortcut: this validator only reduces the attack surface, it is not a sandbox, and
+# clean_env() does not hide /proc/1/environ from a worker running as root. Real
+# isolation = run generated code under a separate uid without access to the worker's
+# /proc; do that before exposing the API to untrusted prompts with the Manim engine.
 _TEX_CALLS = frozenset({"Tex", "MathTex"})
 
 
@@ -28,6 +45,10 @@ def _call_name(node: ast.AST) -> str:
     if isinstance(node, ast.Attribute):
         return node.attr
     return ""
+
+
+def _is_dunder(name: str) -> bool:
+    return name.startswith("__") and name.endswith("__")
 
 
 def _literal_strings(node: ast.Call) -> list[str]:
@@ -63,11 +84,18 @@ def validate_scene_ast_security(source: str, scene_key: str) -> None:
                     raise ValueError(
                         f"Forbidden import '{name}' in generated scene {scene_key}"
                     )
-                if name and name not in {"manim", "numpy", "json", "pathlib", "math", "collections", "itertools", "functools", ""}:
+                if name and name not in {"manim", "numpy", "json", "math", "collections", "itertools", "functools", ""}:
                     raise ValueError(
                         f"Unexpected import '{name}' in generated scene {scene_key} — helpers are already imported"
                     )
+        elif isinstance(node, ast.Attribute) and (_is_dunder(node.attr) or node.attr in _FORBIDDEN_IO_ATTRS):
+            raise ValueError(f"Forbidden attribute '.{node.attr}' in generated scene {scene_key}")
+        elif isinstance(node, ast.Name) and (_is_dunder(node.id) or node.id in _FORBIDDEN_NAMES):
+            # Path is pre-imported by the module template, so banning the import is not enough.
+            raise ValueError(f"Forbidden name '{node.id}' in generated scene {scene_key}")
         elif isinstance(node, ast.Call):
+            if any(kw.arg in ("file_name", "filename") for kw in node.keywords):
+                raise ValueError(f"Forbidden file argument in generated scene {scene_key}")
             if isinstance(node.func, ast.Name) and node.func.id in _FORBIDDEN_CALLS:
                 raise ValueError(
                     f"Forbidden call '{node.func.id}()' in generated scene {scene_key}"
@@ -303,6 +331,7 @@ def smoke_render_scene(
         proc = subprocess.run(
             cmd,
             cwd=video_dir,
+            env=clean_env(),
             capture_output=True,
             text=True,
             timeout=timeout_seconds,

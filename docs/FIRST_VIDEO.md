@@ -2,7 +2,26 @@
 
 Objectif : lancer PromptLoom, créer une vidéo courte, suivre le job puis
 récupérer le MP4 et son rapport. Toutes les commandes partent de la racine du
-dépôt.
+dépôt. Ce document est le seul parcours « clone → premier MP4 » ; les autres
+pages y renvoient.
+
+## À savoir avant de commencer
+
+- **Le premier `make start` est lourd.** Il construit trois images : worker et
+  API (~7,7 Go, mêmes couches : rendu, audio, Torch, Node, Chrome headless),
+  `tts` (~11 Go, taille mesurée sur ce dépôt) et le Studio. Compte au moins
+  plusieurs dizaines de minutes et ~20 Go de disque : c'est une estimation,
+  personne n'a chronométré un build à froid.
+- **Le profil `draft` n'utilise pas le service `tts`** : il force la voix Kokoro
+  (EN/FR). Le téléchargement des ~4,5 Go du modèle Qwen3 ne concerne donc que
+  les profils `standard`/`high`, pas `draft`.
+- **Un `POST` sans `quality_profile` part en `standard`**, donc en Qwen3 sur
+  CPU si tu n'as pas de GPU : des heures sur un Mac (~4 h pour 12 min de
+  narration). Pour une première vidéo, mets `"quality_profile": "draft"`.
+- **Le moteur de rendu par défaut est Remotion** (`VIDEO_API_RENDER_ENGINE=remotion`).
+  Manim reste disponible en le demandant explicitement dans `.env`.
+- **L'API (`8080`) et le Studio (`3000`) n'écoutent que sur `127.0.0.1`.** Voir
+  [Ouvrir au réseau](#ouvrir-au-réseau).
 
 ## Deux façons de piloter la plateforme
 
@@ -10,7 +29,7 @@ dépôt.
 | --- | --- | --- |
 | Pour qui | Première vidéo, usage quotidien, démonstration | Intégration, script, automatisation |
 | Ce que tu obtiens | Formulaire construit depuis les capacités réelles du serveur, suivi en direct, lecteur vidéo, rapport et artefacts | Contrôle total du contrat JSON |
-| Adresse | `http://localhost:3000` | `http://localhost:8080` |
+| Adresse (loopback) | `http://localhost:3000` | `http://localhost:8080` |
 
 Le Studio est démarré par la même commande que le reste de la stack : tu n'as
 rien à installer en plus, et **`curl` n'est plus obligatoire**. Ce tutoriel
@@ -68,7 +87,8 @@ montage. Le moteur est un **choix de déploiement** (`.env`), contrairement à l
 Recommandations :
 
 - **Par défaut** → `qwen3-remote`, sans rien configurer : le service `tts`
-  démarre avec la stack et télécharge ses poids (~4,5 Go) au premier job. Sur
+  démarre avec la stack et télécharge ses poids (~4,5 Go) au premier job
+  `standard`/`high` (pas avec `draft`, qui utilise Kokoro). Sur
   un hôte NVIDIA, ajoute `COMPOSE_FILE=compose.yaml:apps/tts-server/compose.gpu.yaml`
   au `.env` (chemin rapide prévu, pas encore validé sur du vrai matériel).
   Sans GPU, c'est fonctionnel mais lent : ~4 h de synthèse pour 12 min de
@@ -78,7 +98,7 @@ Recommandations :
   simplement le profil `draft`, qui l'utilise de toute façon.
 
   ```text
-  VIDEO_API_VOICE_ENGINE=kokoro
+  VIDEO_API_VOICE_ENGINE=kokoro    # inutile pour draft, qui le force déjà
   VIDEO_API_VOICE_LANGUAGE=en      # en | fr
   VIDEO_API_KOKORO_VOICE=af_bella  # ff_siwis pour le français
   ```
@@ -117,7 +137,7 @@ Postgres **et le Studio**. C'est un raccourci pour :
 docker compose up --build -d
 ```
 
-Le premier build peut être long. Ensuite :
+Le premier build est long (voir « À savoir avant de commencer »). Ensuite :
 
 ```bash
 make status
@@ -134,13 +154,14 @@ Si l'API démarre avant que Postgres soit prêt, attends quelques secondes puis
 relance `make health`.
 
 Le Studio est alors sur <http://localhost:3000> (change le port avec
-`STUDIO_PORT`). Il sert le front-end et relaie `/v1` vers l'API : même origine,
+`STUDIO_PORT`, l'adresse d'écoute avec `STUDIO_BIND`). Il sert le front-end et relaie `/v1` vers l'API : même origine,
 donc pas de CORS à configurer.
 
 ## 4. Créer un job court
 
 Le profil `draft` est adapté à une première boucle. Il privilégie la vitesse et
-force Kokoro pour l'anglais ou le français.
+force Kokoro pour l'anglais ou le français ; sans `quality_profile`, le job
+part en `standard` (voir plus haut).
 
 ### Parcours A — depuis le Studio (recommandé)
 
@@ -308,6 +329,33 @@ demande `required: true` fait échouer le job côté API.
 | Le téléchargement retourne `404` | Job incomplet ou artefacts expirés. | Vérifie le statut et `VIDEO_API_JOB_TTL_DAYS`. |
 | `voice.log` : `TTS server unreachable`, `HTTP 409` ou `Rebuild it` | Service `tts` arrêté, serveur sur un autre moteur/modèle, ou image construite pour l'autre moteur. | `curl localhost:8100/healthz` et `docker compose logs tts` ; après un changement de `TTS_SERVER_ENGINE`, `docker compose up -d --build`. |
 | La voix est lente | Qwen3 ou Chatterbox sur CPU. | Ajoute l'override GPU du service `tts`, ou utilise `draft` (Kokoro), OpenAI TTS ou un serveur vocal GPU distant. |
+
+## Ouvrir au réseau
+
+Par défaut, l'API et le Studio sont liés à `127.0.0.1` : seule la machine
+elle-même y accède. Pour les servir à d'autres machines (par exemple ton hôte
+GPU distant), mets dans le `.env` racine :
+
+```text
+VIDEO_API_KEYS=<une-cle-longue>     # OBLIGATOIRE : vide, l'API est ouverte à tous
+VIDEO_API_BIND=0.0.0.0              # API
+STUDIO_BIND=0.0.0.0                 # Studio (optionnel)
+```
+
+puis `docker compose up -d`. N'ouvre jamais ces ports sans `VIDEO_API_KEYS`.
+Le service `tts` reste sur `127.0.0.1:8100` ; pour un serveur vocal distant,
+lance `apps/tts-server` sur l'autre machine avec `TTS_SERVER_API_KEYS`, et
+renseigne côté worker `VIDEO_API_TTS_SERVER_URL` et
+`VIDEO_API_TTS_SERVER_API_KEY` (même valeur).
+
+Pour protéger le service `tts` de la stack locale, mets
+`VIDEO_API_TTS_SERVER_API_KEY=<cle>` dans le `.env` **racine** : le service
+`tts` en reprend la valeur (`TTS_SERVER_API_KEYS`) et le worker l'envoie. Une
+clé placée seulement dans `apps/video-api/.env` atteint le worker mais pas `tts`,
+qui resterait sans authentification.
+
+Sous Linux, `host.docker.internal` (pour un LLM sur l'hôte) est résolu par
+`extra_hosts` dans le compose de `api` et `worker`.
 
 ## Arrêter proprement
 

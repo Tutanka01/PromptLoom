@@ -431,7 +431,7 @@ function CreateForm({ caps }: { caps: EffectiveCaps }) {
                   : themed
                     ? "Palette imposée à toute la vidéo (et à chaque langue d'un batch). Le rendu passe en Remotion."
                     : effectiveEngine === "manim"
-                      ? "Rendu Manim (défaut du serveur) : un seul look. Choisir une palette fait passer le rendu en Remotion."
+                      ? "Rendu Manim : un seul look. Choisir une palette fait passer le rendu en Remotion."
                       : "Auto : le modèle choisit librement la palette selon le sujet, sans préférence. La palette retenue apparaît dans le rapport."
               }
             >

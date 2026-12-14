@@ -17,6 +17,8 @@ from __future__ import annotations
 import difflib
 import json
 import logging
+import re
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -59,15 +61,49 @@ def find_anchor(words: list[dict[str, Any]], anchor: str) -> float | None:
     return best_start if best_score >= MATCH_THRESHOLD else None
 
 
-def anchor_in_text(text: str, anchor: str) -> bool:
-    """True if *anchor* fuzzy-matches somewhere in *text* (pre-TTS validation).
+_UNSPACED_RE = re.compile(r"[฀-๿぀-ヿ㐀-䶿一-鿿豈-﫿]")
 
-    Reuses the exact matcher used against the aligned audio, with word indices
-    standing in for timestamps — so "will this anchor resolve to a cue later?"
-    is answered by the same logic that will resolve it.
+
+def is_latin_script(text: str) -> bool:
+    """True when most letters of *text* are Latin (the aligner's only charset)."""
+    letters = [ch for ch in text if ch.isalpha()]
+    return not letters or sum(ord(ch) < 0x250 for ch in letters) * 2 >= len(letters)
+
+
+def _script_tokens(text: str) -> list[str]:
+    """NFKC, no combining marks (harakat, accents) or tatweel, casefolded words."""
+    folded = "".join(
+        ch for ch in unicodedata.normalize("NFKD", unicodedata.normalize("NFKC", text))
+        if not unicodedata.combining(ch) and ch != "ـ"
+    )
+    return re.findall(r"\w+", unicodedata.normalize("NFC", folded).casefold())
+
+
+def anchor_position(text: str, anchor: str) -> float | None:
+    """Where *anchor* starts in *text*, as a 0-1 fraction, or None if absent.
+
+    Latin narration reuses the exact matcher used against the aligned audio,
+    with word indices standing in for timestamps — so "will this anchor resolve
+    to a cue later?" is answered by the same logic that will resolve it. Other
+    scripts (the aligner keeps Latin only) use a normalised verbatim search on
+    whole words, or on characters for unspaced scripts (CJK, Thai).
     """
-    words = [{"w": w, "start": float(i)} for i, w in enumerate(normalize_words(text))]
-    return find_anchor(words, anchor) is not None
+    if is_latin_script(text):
+        words = [{"w": w, "start": float(i)} for i, w in enumerate(normalize_words(text))]
+        start = find_anchor(words, anchor)
+        return None if start is None else start / len(words)
+    haystack, needle = " ".join(_script_tokens(text)), " ".join(_script_tokens(anchor))
+    if not needle:
+        return None
+    if not _UNSPACED_RE.search(needle):
+        haystack, needle = f" {haystack} ", f" {needle} "
+    index = haystack.find(needle)
+    return None if index < 0 else index / len(haystack)
+
+
+def anchor_in_text(text: str, anchor: str) -> bool:
+    """True if *anchor* fuzzy-matches somewhere in *text* (pre-TTS validation)."""
+    return anchor_position(text, anchor) is not None
 
 
 def _scene_cues(
@@ -115,7 +151,10 @@ def resolve_cues(video_dir: Path, blueprint: Any) -> dict[str, list[float | None
     cues_by_key: dict[str, list[float | None]] = {}
     for scene in blueprint.scenes:
         beats = getattr(scene, "beats", None) or []
-        if not beats:
+        # The aligner keeps Latin words only: the few in an Arabic or CJK
+        # narration ("TCP", "1991") get spread over the whole audio, so their
+        # times are meaningless. Those scenes keep the default timings.
+        if not beats or not is_latin_script(str(getattr(scene, "narration", "") or "")):
             continue
         words = (alignment.get(scene.key) or {}).get("words") or []
         duration = float(durations.get(scene.key) or 0.0)

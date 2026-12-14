@@ -45,7 +45,6 @@ export { Icon, ICON_NAMES } from "./catalog/Icon";
 // --- Layout primitives -----------------------------------------------------
 export {
   FitText,
-  Background,
   TitleBar,
   TITLE_STAGE_TOP,
   Card,
