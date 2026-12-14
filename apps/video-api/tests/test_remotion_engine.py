@@ -245,7 +245,8 @@ def test_dark_colours_are_lifted_to_read_on_dark_themes() -> None:
     assert lifted != "#1e3a8a"
     r, g, b = (int(lifted[i:i + 2], 16) / 255 for i in (1, 3, 5))
     assert _luminance(r, g, b) >= 0.115 and b > r  # still blue
-    assert diagram["nodes"][1]["color"] == "#3A86FF"  # readable colours are untouched
+    # A palette-hint hex becomes its theme token, so it follows the art direction.
+    assert diagram["nodes"][1]["color"] == "var(--c-user, #3A86FF)"
     assert diagram["edges"][0]["color"] != "#000" and diagram["accent"] != "#7f1d1d"
     assert _readable_color("var(--c-user)") == "var(--c-user)" and _readable_color("red") == "red"
 
@@ -758,3 +759,150 @@ def test_make_engine_defaults_to_manim() -> None:
 def test_make_engine_unknown_falls_back_to_manim() -> None:
     settings = Settings(repo_root=REPO_ROOT, render_engine="bogus")
     assert isinstance(make_engine(settings, LLMClient(settings)), ManimEngine)
+
+
+def test_readable_colours_untouched_and_theme_tokens_pass_through() -> None:
+    from video_api.pipeline.remotion_blueprint import _readable_color
+
+    assert _readable_color("#4CC9F0") == "#4CC9F0"  # already readable on dark
+    assert _readable_color("var(--c-kernel, #FFBE0B)") == "var(--c-kernel, #FFBE0B)"
+    assert _readable_color("#ffbe0b") == "var(--c-kernel, #FFBE0B)"
+
+
+def test_paper_theme_darkens_pale_colours() -> None:
+    from video_api.pipeline.remotion_blueprint import _MAX_LUMINANCE_ON_LIGHT, _luminance
+
+    raw = _wrap_scene(
+        "diagram",
+        {
+            "nodes": [
+                {"id": "a", "label": "Pale", "x": -3, "y": 0, "color": "#FFD166"},
+                {"id": "b", "label": "Ink", "x": 3, "y": 0, "color": "#1e3a8a"},
+            ],
+            "edges": [{"from": "a", "to": "b"}],
+        },
+    )
+    raw["art_direction"] = "paper"
+    out = normalize_remotion_blueprint(raw, 240)
+    assert out["art_direction"] == "paper"
+    nodes = out["scenes"][0]["props"]["nodes"]
+    pale = nodes[0]["color"]
+    assert pale != "#FFD166"
+    r, g, b = (int(pale[i:i + 2], 16) / 255 for i in (1, 3, 5))
+    assert _luminance(r, g, b) <= _MAX_LUMINANCE_ON_LIGHT
+    # Dark ink already reads on paper: it is NOT lightened as on the dark themes.
+    assert nodes[1]["color"] == "#1e3a8a"
+
+
+def test_cold_open_turns_opening_title_card_into_hook() -> None:
+    from video_api.pipeline.remotion_blueprint import enforce_cold_open
+
+    outline = [
+        {"key": "Scene1_IntroEN", "component": "TitleScene", "goal": "Introduce FairMEC."},
+        {"key": "Scene2_ProblemEN", "component": "ComparisonScene", "goal": "The conflict."},
+    ]
+    assert enforce_cold_open(outline) is True
+    assert outline[0]["component"] == "QuoteScene"
+    assert "Cold open" in outline[0]["goal"] and "Introduce FairMEC." in outline[0]["goal"]
+    assert outline[1]["component"] == "ComparisonScene"
+    # Idempotent, and a hook that is already visual is left alone.
+    assert enforce_cold_open(outline) is False
+    assert enforce_cold_open([{"component": "TitleScene"}]) is False  # nothing to open on
+
+
+def test_two_pass_keeps_outline_art_direction_and_cold_open(monkeypatch) -> None:
+    """Regression: the outline's art_direction was dropped between the outline
+    and the final blueprint, so every two-pass video rendered in `default`."""
+    from video_api.pipeline.remotion_blueprint import fake_remotion_blueprint
+
+    settings = Settings(fake_llm=True)
+    client = LLMClient(settings)
+    fake = fake_remotion_blueprint("Explain derivatives", "math", 240)
+    outline = {
+        "title": fake.title,
+        "theme": fake.theme,
+        "slug": fake.slug,
+        "subject_area": "math",
+        "difficulty": "intro",
+        "audience": fake.audience,
+        "teaching_goal": fake.teaching_goal,
+        "learning_objectives": fake.learning_objectives,
+        "style_notes": fake.style_notes,
+        "art_direction": "paper",
+        "scenes": [
+            {"key": sc.key, "component": sc.component, "duration_seconds": sc.duration_seconds, "goal": "g"}
+            for sc in fake.scenes
+        ],
+    }
+    assert outline["scenes"][0]["component"] == "TitleScene"
+    seen: dict = {}
+    monkeypatch.setattr(client, "_complete", lambda *a, **k: json.dumps(outline))
+
+    def write_scenes(_client, _prompt, _outline, outline_scenes, _degradations, **_kwargs):
+        seen["components"] = [sc["component"] for sc in outline_scenes]
+        return [sc.model_dump() for sc in fake.scenes]
+
+    monkeypatch.setattr(client, "_write_remotion_scenes", write_scenes)
+    blueprint = client._generate_remotion_two_pass(None, "Explain derivatives", "math", 240)
+    assert blueprint.art_direction == "paper"
+    assert seen["components"][0] == "QuoteScene"
+
+
+def test_theme_swatches_match_tokens() -> None:
+    """The colours GET /v1/capabilities advertises for previews must be the
+    renderer's real palette values."""
+    import re
+    from video_api.schemas import REMOTION_THEME_SWATCHES, REMOTION_THEMES
+
+    tokens = (REMOTION_DIR / "src" / "style" / "tokens.ts").read_text(encoding="utf-8")
+    default_block = re.search(r"const DEFAULT_PALETTE = \{(.*?)\} as const", tokens, re.DOTALL).group(1)
+    palettes = {"default": dict(re.findall(r'(\w+): "(#[0-9A-Fa-f]{6})"', default_block))}
+    themes_block = re.search(r"export const THEMES = \{(.*?)\n\} satisfies", tokens, re.DOTALL).group(1)
+    for name, body in re.findall(r"^\s{2}(\w+): \{ (bg:.*?) \},?$", themes_block, re.MULTILINE):
+        palettes[name] = dict(re.findall(r'(\w+): "(#[0-9A-Fa-f]{6})"', body))
+    assert set(REMOTION_THEME_SWATCHES) == set(REMOTION_THEMES)
+    for name, swatch in REMOTION_THEME_SWATCHES.items():
+        palette = palettes[name]
+        assert swatch["bg"] == palette["bg"], name
+        assert swatch["panel"] == palette["panel"], name
+        assert swatch["text"] == palette["text"], name
+        assert swatch["accents"] == [palette[k] for k in ("user", "kernel", "success", "purple")], name
+
+
+def test_requested_art_direction_overrides_llm_choice_and_rereads_colours() -> None:
+    from video_api.pipeline.remotion_blueprint import (
+        _MAX_LUMINANCE_ON_LIGHT,
+        _luminance,
+        apply_art_direction,
+        fake_remotion_blueprint,
+    )
+
+    blueprint = fake_remotion_blueprint("Explain derivatives", "math", 240)
+    assert blueprint.art_direction == "default"
+    # A pale LLM colour, readable on the dark palette the LLM picked.
+    blueprint.scenes[1].props["accent"] = "#FFD166"
+    assert apply_art_direction(blueprint, "auto") is False
+    assert blueprint.art_direction == "default"
+    assert apply_art_direction(blueprint, "paper") is True
+    assert blueprint.art_direction == "paper"
+    pale = blueprint.scenes[1].props["accent"]
+    r, g, b = (int(pale[i:i + 2], 16) / 255 for i in (1, 3, 5))
+    assert _luminance(r, g, b) <= _MAX_LUMINANCE_ON_LIGHT
+    with pytest.raises(ValueError):
+        apply_art_direction(blueprint, "neon")
+
+
+def test_art_direction_prompt_has_no_preference() -> None:
+    """Under "auto" the LLM chooses freely: palettes are listed alphabetically
+    and nothing steers it (no document->paper rule, no 'default if unsure')."""
+    from video_api.pipeline.remotion_blueprint import REMOTION_OUTLINE_PROMPT, REMOTION_SYSTEM_PROMPT
+    from video_api.schemas import REMOTION_THEMES
+
+    enum = " | ".join(sorted(REMOTION_THEMES))
+    for prompt in (REMOTION_SYSTEM_PROMPT, REMOTION_OUTLINE_PROMPT):
+        assert f'"art_direction": "{enum}"' in prompt
+        rule = prompt[prompt.index("ART DIRECTION"):]
+        rule = rule[: rule.index("entire blueprint")]
+        assert "production_context.art_direction" in rule
+        assert "research_context" not in rule and "if unsure" not in rule.lower()
+        assert "none is preferred" in rule

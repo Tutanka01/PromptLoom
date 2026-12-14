@@ -70,6 +70,21 @@ def test_limits_and_defaults_are_advertised() -> None:
     assert payload["defaults"]["render_engine"] in payload["render_engines"]
 
 
+def test_art_directions_are_advertised_without_preference() -> None:
+    from video_api.schemas import REMOTION_THEMES
+
+    payload = capabilities_payload(Settings())
+    ids = [item["id"] for item in payload["art_directions"]]
+    # Every palette, alphabetical (none featured first); "auto" is the default.
+    assert ids == sorted(REMOTION_THEMES)
+    assert payload["defaults"]["art_direction"] == "auto"
+    light = {item["id"] for item in payload["art_directions"] if item["light"]}
+    assert light == {"paper"}
+    for item in payload["art_directions"]:
+        swatch = item["swatch"]
+        assert swatch["bg"].startswith("#") and len(swatch["accents"]) == 4
+
+
 def test_out_of_window_env_duration_default_is_clamped() -> None:
     payload = capabilities_payload(Settings(default_target_duration_seconds=10_000))
     assert payload["limits"]["target_duration_seconds"]["default"] == 900

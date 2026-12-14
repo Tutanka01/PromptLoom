@@ -69,13 +69,13 @@ export const BarChart: React.FC<{
   const format = (v: number): string => `${v.toFixed(decimals)}${suffix}`;
   const growOf = (i: number): number => clamp01(reveal?.[i] ?? grow);
 
-  const legendH = legend.length ? 58 : 0;
-  const labelOpts = { maxLines: 2, max: 28, min: 18, weight: 600 };
+  const legendH = legend.length ? 66 : 0;
+  const labelOpts = { maxLines: 2, max: 34, min: 22, weight: 600 };
   const labels = cats.map((c) => c.label);
 
   // Vertical columns when every label fits its slot on <= 2 lines.
   const slot = width / n;
-  const colFit = fitTogether(labels, { ...labelOpts, width: slot - 18, min: 20 });
+  const colFit = fitTogether(labels, { ...labelOpts, width: slot - 18, min: 24 });
   const vertical = colFit.fits;
 
   const legendRow = legend.length ? (
@@ -83,7 +83,7 @@ export const BarChart: React.FC<{
       {legend.map((l, i) => (
         <div key={i} style={{ display: "flex", alignItems: "center", gap: 12 }}>
           <div style={{ width: 22, height: 22, borderRadius: 5, background: l.color }} />
-          <span style={{ color: colors.text, fontFamily: fonts.sans, fontSize: 26, fontWeight: 600 }}>{l.label}</span>
+          <span style={{ color: colors.text, fontFamily: fonts.sans, fontSize: 30, fontWeight: 600 }}>{l.label}</span>
         </div>
       ))}
     </div>
@@ -92,14 +92,14 @@ export const BarChart: React.FC<{
   if (vertical) {
     const labelSize = colFit.fontSize;
     const labelH = colFit.lines * labelSize * 1.18 + 16;
-    const valueH = 44;
+    const valueH = 52;
     const top = legendH + valueH;
     const baseY = height - labelH;
     const plotH = Math.max(40, baseY - top);
     const cluster = Math.min(slot * 0.72, k * 150);
     const innerGap = k > 1 ? 6 : 0;
     const barW = (cluster - innerGap * (k - 1)) / k;
-    const valueSize = fitTogether(all.map(format), { width: barW + innerGap, maxLines: 1, max: 28, min: 15, weight: 700 }).fontSize;
+    const valueSize = fitTogether(all.map(format), { width: barW + innerGap, maxLines: 1, max: 34, min: 16, weight: 700 }).fontSize;
     return (
       <div style={{ position: "relative", width, height }}>
         {legendRow}
@@ -170,7 +170,7 @@ export const BarChart: React.FC<{
   const labelW = Math.min(labelColMax, Math.max(...labels.map((l) => wrapText(l, labelSize, labelColMax * 0.96).widest)) + 8);
   const thick = Math.min(52, (rowH * 0.7) / k);
   const innerGap = k > 1 ? 4 : 0;
-  const valueSize = Math.max(18, Math.min(28, Math.round(thick * 0.62)));
+  const valueSize = Math.max(20, Math.min(34, Math.round(thick * 0.62)));
   const valueW = Math.max(...all.map((v) => measureText(format(v), valueSize, 700))) + 18;
   const x0 = labelW + 26;
   const barMax = Math.max(40, width - x0 - valueW);

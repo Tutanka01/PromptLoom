@@ -7,6 +7,7 @@ import { JsonView } from "../../components/JsonView";
 import { AuthImage } from "../../components/AuthImage";
 import { useDownload } from "../../lib/useDownload";
 import { formatDuration } from "../../lib/format";
+import { appearanceLabel } from "../../lib/appearance";
 
 function findPngPaths(node: unknown, out: string[] = [], depth = 0): string[] {
   if (depth > 6 || out.length > 24) return out;
@@ -41,10 +42,16 @@ export function ReportTab({ jobId }: { jobId: string }) {
   const duration = asNumber(data.duration) ?? asNumber(data.duration_seconds);
   const snapshots = [...new Set(findPngPaths(data))];
   const subtitles = (data.subtitles ?? {}) as { srt?: string; vtt?: string };
+  // report.appearance: palette requested vs actually used ("auto" = the
+  // model's free choice). Absent on reports written before the field existed.
+  const appearance = data.appearance as { requested?: string; effective?: string | null } | undefined;
+  const appearanceValue = appearance?.effective
+    ? `${appearanceLabel(appearance.effective)}${appearance.requested === "auto" ? " (auto)" : ""}`
+    : undefined;
 
   return (
     <div className="flex flex-col gap-5">
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+      <div className={`grid grid-cols-2 gap-3 ${appearanceValue ? "sm:grid-cols-5" : "sm:grid-cols-4"}`}>
         <Metric label="Durée" value={duration ? formatDuration(duration) : "—"} />
         <Metric label="Profil" value={(data.quality_profile as string) ?? "—"} />
         <Metric label="Snapshots" value={`${snapshots.length}`} />
@@ -52,6 +59,7 @@ export function ReportTab({ jobId }: { jobId: string }) {
           label="Sous-titres"
           value={subtitles.srt || subtitles.vtt ? "présents" : "aucun"}
         />
+        {appearanceValue && <Metric label="Apparence" value={appearanceValue} />}
       </div>
 
       {(subtitles.srt || subtitles.vtt) && (

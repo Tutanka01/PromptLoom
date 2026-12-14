@@ -15,7 +15,11 @@ from __future__ import annotations
 from video_api.config import Settings
 from video_api.languages import SUPPORTED_LANGUAGES
 from video_api.schemas import (
+    ART_DIRECTION_AUTO,
     DURATION_MAX_SECONDS,
+    LIGHT_REMOTION_THEMES,
+    REMOTION_THEME_SWATCHES,
+    REMOTION_THEMES,
     DURATION_MIN_SECONDS,
     MAX_BATCH_LANGUAGES,
     PROMPT_MAX_CHARS,
@@ -82,6 +86,16 @@ def capabilities_payload(settings: Settings) -> dict:
         "languages_by_profile": languages_by_profile,
         "voice_selection_by_profile": voice_selection_by_profile,
         "render_engines": list(RENDER_ENGINES),
+        # Appearances a request may impose (art_direction); "auto" is the
+        # default and lets the LLM choose. Alphabetical: no palette is featured.
+        "art_directions": [
+            {
+                "id": theme,
+                "light": theme in LIGHT_REMOTION_THEMES,
+                "swatch": REMOTION_THEME_SWATCHES[theme],
+            }
+            for theme in sorted(REMOTION_THEMES)
+        ],
         "features": {
             "research": _provider_feature(settings.research_provider),
             "stock_assets": _provider_feature(settings.asset_provider),
@@ -120,5 +134,6 @@ def capabilities_payload(settings: Settings) -> dict:
             "caption_mode": settings.caption_mode,
             "quality_profile": "standard",
             "render_engine": settings.render_engine,
+            "art_direction": ART_DIRECTION_AUTO,
         },
     }

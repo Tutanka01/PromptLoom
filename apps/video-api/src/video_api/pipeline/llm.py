@@ -1140,6 +1140,8 @@ class LLMClient:
             sc["key"] = rb._normalise_key(sc.get("key"), index)
             sc["component"] = rb._normalise_component(sc.get("component"))
             sc["duration_seconds"] = max(12, min(90, int(_safe_int(sc.get("duration_seconds"), 30))))
+        if rb.enforce_cold_open(outline_scenes):
+            logger.info("llm.remotion.outline.cold_open scene1=TitleScene->QuoteScene")
         _rescale_outline_durations(outline_scenes, effective_target)
         logger.info(
             "llm.remotion.outline.done scenes=%d components=%s",
@@ -1165,6 +1167,8 @@ class LLMClient:
             for key in (
                 "title", "theme", "slug", "subject_area", "difficulty",
                 "audience", "teaching_goal", "learning_objectives", "style_notes",
+                # Without it every two-pass video fell back to the default palette.
+                "art_direction",
             )
         }
         data["target_duration_seconds"] = effective_target

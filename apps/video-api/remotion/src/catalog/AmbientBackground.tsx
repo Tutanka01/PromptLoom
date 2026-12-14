@@ -24,7 +24,9 @@ export const AmbientBackground: React.FC<{ accent?: string }> = ({ accent = colo
       const x = i * 64 + drift;
       const y = j * 64 + (drift * 0.5);
       const tw = 0.18 + 0.12 * Math.sin(frame * 0.04 + i * 0.7 + j * 0.5);
-      dots.push(<circle key={`${i}-${j}`} cx={x} cy={y} r={1.6} fill="#36405a" opacity={tw} />);
+      // Dot colour is a theme variable, so it must go through style (CSS
+      // variables do not resolve in the SVG `fill=` attribute).
+      dots.push(<circle key={`${i}-${j}`} cx={x} cy={y} r={1.6} style={{ fill: "var(--dot, #36405a)" }} opacity={tw} />);
     }
   }
 
@@ -33,10 +35,12 @@ export const AmbientBackground: React.FC<{ accent?: string }> = ({ accent = colo
       <AbsoluteFill
         style={{
           background: `radial-gradient(720px 520px at ${gx}px ${gy}px, ${alpha(accent, 0.12)} 0%, rgba(0,0,0,0) 70%)`,
+          // On the light theme a saturated glow reads as a grey smudge.
+          opacity: "var(--glow, 1)" as unknown as number,
         }}
       />
       <AbsoluteFill
-        style={{ background: `linear-gradient(180deg, ${colors.bgTop} 0%, rgba(13,16,23,0) 42%)` }}
+        style={{ background: `linear-gradient(180deg, ${colors.bgTop} 0%, ${alpha(colors.bgTop, 0)} 42%)` }}
       />
       <svg width={WIDTH} height={HEIGHT} style={{ position: "absolute" }}>
         {dots}

@@ -12,6 +12,8 @@ import type { DocumentResponse, QualityProfile, RenderEngine } from "../../api/t
 import { allowedLanguages, engineLabel, normalizeCaps, type EffectiveCaps } from "../../lib/capabilities";
 import { LanguagePicker } from "./LanguagePicker";
 import { DocumentPicker } from "./DocumentPicker";
+import { AppearancePicker } from "./AppearancePicker";
+import { appearanceLabel } from "../../lib/appearance";
 import {
   formSchema,
   makeDefaults,
@@ -73,6 +75,7 @@ function CreateForm({ caps }: { caps: EffectiveCaps }) {
   const renderEngine = watch("render_engine");
   const captions = watch("captions");
   const duration = watch("target_duration_seconds");
+  const artDirection = watch("art_direction");
 
   // ---- Deployment-driven option sets -------------------------------------
 
@@ -134,6 +137,14 @@ function CreateForm({ caps }: { caps: EffectiveCaps }) {
     }
   }, [mode, caps.research.available, caps.stockAssets.available, sourceDoc, setValue, getValues]);
 
+  // Palettes only exist in the Remotion renderer: choosing Manim explicitly
+  // brings the appearance back to "auto" (the server would answer 422).
+  useEffect(() => {
+    if (renderEngine === "manim" && getValues("art_direction") !== "auto") {
+      setValue("art_direction", "auto");
+    }
+  }, [renderEngine, getValues, setValue]);
+
   function attachDocument(doc: DocumentResponse | null) {
     setSourceDoc(doc);
     if (doc && !getValues("prompt").trim()) {
@@ -162,8 +173,10 @@ function CreateForm({ caps }: { caps: EffectiveCaps }) {
   ];
 
   const advancedMode = mode === "editorial" || mode === "cinematic";
-  // Document figures only render with Remotion, so the server picks it too.
-  const autoEngine: RenderEngine = advancedMode || sourceDoc ? "remotion" : caps.defaults.renderEngine;
+  const themed = artDirection !== "auto";
+  // Document figures and palettes only render with Remotion, so the server
+  // picks it too.
+  const autoEngine: RenderEngine = advancedMode || sourceDoc || themed ? "remotion" : caps.defaults.renderEngine;
   const engineOptions: SegOption<"auto" | RenderEngine>[] = [
     {
       value: "auto",
@@ -172,7 +185,9 @@ function CreateForm({ caps }: { caps: EffectiveCaps }) {
         ? "Les modes éditorial et cinématique rendent avec Remotion."
         : sourceDoc
           ? "Les figures du document s'affichent avec Remotion."
-          : "Défaut du serveur pour le mode technique.",
+          : themed
+            ? "Une apparence imposée se rend avec Remotion."
+            : "Défaut du serveur pour le mode technique.",
     },
     ...caps.renderEngines.map((engine) => ({
       value: engine,
@@ -195,6 +210,9 @@ function CreateForm({ caps }: { caps: EffectiveCaps }) {
     `~${formatDuration(duration)}`,
     qualityProfile === "draft" ? "brouillon" : qualityProfile === "high" ? "qualité élevée" : "standard",
     `rendu ${effectiveEngine === "remotion" ? "Remotion" : "Manim"}`,
+    ...(caps.artDirections.length > 0 && effectiveEngine === "remotion"
+      ? [`apparence ${artDirection === "auto" ? "auto" : appearanceLabel(artDirection)}`]
+      : []),
     `voix ${selectedVoice ? selectedVoice.label : `auto (${engineLabel(voiceEngine)})`}`,
     researchOn ? "recherche activée" : "sans recherche",
     ...(captions !== "off" ? ["sous-titres"] : []),
@@ -402,6 +420,36 @@ function CreateForm({ caps }: { caps: EffectiveCaps }) {
             />
           </Field>
         </FormSection>
+
+        {caps.artDirections.length > 0 && (
+          <FormSection label="Apparence" title="À quoi ressemble la vidéo ?">
+            <Field
+              label="Palette"
+              hint={
+                renderEngine === "manim"
+                  ? "Indisponible avec Manim, qui a un seul look. Choisis Remotion (ou Auto) dans Avancé."
+                  : themed
+                    ? "Palette imposée à toute la vidéo (et à chaque langue d'un batch). Le rendu passe en Remotion."
+                    : effectiveEngine === "manim"
+                      ? "Rendu Manim (défaut du serveur) : un seul look. Choisir une palette fait passer le rendu en Remotion."
+                      : "Auto : le modèle choisit librement la palette selon le sujet, sans préférence. La palette retenue apparaît dans le rapport."
+              }
+            >
+              <Controller
+                control={control}
+                name="art_direction"
+                render={({ field }) => (
+                  <AppearancePicker
+                    options={caps.artDirections}
+                    value={field.value}
+                    onChange={field.onChange}
+                    disabled={renderEngine === "manim"}
+                  />
+                )}
+              />
+            </Field>
+          </FormSection>
+        )}
 
         <Card className="overflow-hidden">
           <button

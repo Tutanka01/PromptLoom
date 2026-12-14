@@ -597,6 +597,17 @@ class VideoPipeline:
                 # Never allow an LLM to invent provenance identifiers. Fake
                 # mode attaches its deterministic fixture so advanced smoke
                 # tests exercise the complete sourced path.
+                # A requested appearance (art_direction != "auto") overrides the
+                # palette the LLM chose, on every attempt and batch language.
+                if self.engine.name == "remotion":
+                    from video_api.pipeline.remotion_blueprint import apply_art_direction
+
+                    if apply_art_direction(blueprint, self.production_options.art_direction):
+                        logger.info(
+                            "job.art_direction.forced job_id=%s art_direction=%s",
+                            job.id,
+                            self.production_options.art_direction,
+                        )
                 valid_source_ids = {source.id for source in getattr(research, "sources", [])}
                 for scene in blueprint.scenes:
                     current = list(getattr(scene, "source_ids", []) or [])
@@ -930,6 +941,12 @@ class VideoPipeline:
                 final_report["quality"] = _quality_summary(blueprint, video_dir, cued_scenes)
                 final_report["quality_profile"] = self.quality_profile
                 final_report["production"] = self.production_options.model_dump()
+                # Requested vs used palette: with "auto" this is where the LLM's
+                # choice becomes visible. Manim has no palette (effective None).
+                final_report["appearance"] = {
+                    "requested": self.production_options.art_direction,
+                    "effective": getattr(blueprint, "art_direction", None),
+                }
                 final_report["research"] = {
                     "enabled": research is not None,
                     "provider": getattr(research, "provider", None),

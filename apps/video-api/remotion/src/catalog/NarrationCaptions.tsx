@@ -1,6 +1,6 @@
 import React from "react";
 import {interpolate, useCurrentFrame, useVideoConfig} from "remotion";
-import {colors, fonts} from "../style/tokens";
+import { colors, fonts, ON_DARK } from "../style/tokens";
 
 /** One spoken word of a cue, with its global (whole-video) timing in seconds. */
 export type CaptionWord = {text: string; start: number; end: number};
@@ -65,6 +65,8 @@ export const SubtitleTrack: React.FC<{
           padding: "15px 26px 17px",
           borderRadius: 18,
           maxWidth: "100%",
+          // The pill is dark in every theme: keep its words light on paper too.
+          ...ON_DARK,
           background: "rgba(7, 10, 16, 0.82)",
           border: "1px solid rgba(255,255,255,0.12)",
           boxShadow: "0 16px 44px rgba(0,0,0,0.40)",

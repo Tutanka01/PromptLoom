@@ -74,6 +74,7 @@ def snapshot_of(job: VideoJob) -> dict[str, Any]:
         "quality_profile": job.quality_profile,
         "render_engine": production.get("render_engine"),
         "production_mode": production.get("mode"),
+        "art_direction": production.get("art_direction", "auto") if production else None,
         "progress": job.progress,
         "current_step": job.current_step,
         "error_message": job.error_message,

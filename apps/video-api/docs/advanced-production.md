@@ -160,8 +160,12 @@ la configuration.
   mesure le final et signale clipping / quasi-silence
   (`reports/final/audio_stats.json`). Voir operations.md ;
 - **direction artistique** : le blueprint choisit une palette `art_direction`
-  (default/blueprint/forest/synthwave/carbon/plum) adaptee au sujet ; `default`
-  garde le look historique. Detail dans remotion-engine.md.
+  (default/blueprint/forest/synthwave/carbon/plum, ou `paper`, thème clair
+  conseille pour un PDF source) adaptee au sujet ; `default` garde le look
+  historique. Detail dans remotion-engine.md ;
+- **ouverture a froid** : en generation deux passes, un plan qui ouvre sur une
+  `TitleScene` voit sa scene 1 convertie en `QuoteScene` (l'accroche en une
+  phrase) avant l'ecriture de la narration (`enforce_cold_open`).
 
 ### Gate anti-diaporama
 

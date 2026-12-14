@@ -1,5 +1,6 @@
 import React from "react";
-import { alpha, colors, fonts, mu, mx, my } from "../style/tokens";
+import { fitText } from "../style/fit";
+import { alpha, colors, fonts, mu, mx, my, shadows } from "../style/tokens";
 
 /**
  * A grid of labelled cells — the workhorse primitive for low-level/kernel
@@ -50,7 +51,7 @@ export const MemoryGrid: React.FC<{
               borderRadius: mu(0.08),
               background: cell.highlight ? alpha(col, 0.13) : colors.panel,
               border: `${cell.highlight ? 3 : 2}px solid ${col}`,
-              boxShadow: cell.highlight ? `0 0 ${mu(0.14)}px ${alpha(col, 0.53)}` : "0 4px 14px rgba(0,0,0,0.30)",
+              boxShadow: cell.highlight ? `0 0 ${mu(0.14)}px ${alpha(col, 0.53)}` : shadows.card,
               display: "flex",
               flexDirection: "column",
               alignItems: "center",
@@ -59,10 +60,10 @@ export const MemoryGrid: React.FC<{
             }}
           >
             {cell.label ? (
-              <span style={{ color: colors.text, fontFamily: fonts.mono, fontSize: 26, fontWeight: 600 }}>{cell.label}</span>
+              <span style={{ color: colors.text, fontFamily: fonts.mono, fontSize: fitText(cell.label, { width: mu(cellW) - 24, maxLines: 1, max: Math.min(40, Math.round(mu(cellH) * 0.3)), min: 16, weight: 600, family: fonts.mono }).fontSize, fontWeight: 600, whiteSpace: "nowrap" }}>{cell.label}</span>
             ) : null}
             {cell.sub ? (
-              <span style={{ color: colors.muted, fontFamily: fonts.sans, fontSize: 17 }}>{cell.sub}</span>
+              <span style={{ color: colors.muted, fontFamily: fonts.sans, fontSize: fitText(cell.sub, { width: mu(cellW) - 24, maxLines: 1, max: Math.min(26, Math.round(mu(cellH) * 0.2)), min: 14, weight: 400 }).fontSize, whiteSpace: "nowrap" }}>{cell.sub}</span>
             ) : null}
           </div>
         );

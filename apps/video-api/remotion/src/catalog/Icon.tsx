@@ -189,9 +189,12 @@ export const Icon: React.FC<{
   if (!Cmp) {
     return null;
   }
+  // Lucide writes `color` into the SVG `stroke=` attribute, where a theme
+  // colour (`var(--c-*)`) does not resolve. Set it as the CSS `color` of the
+  // wrapper and let the icon stroke with `currentColor`.
   return (
-    <span style={{ display: "inline-flex", opacity, lineHeight: 0 }}>
-      <Cmp size={size} color={color} strokeWidth={strokeWidth} />
+    <span style={{ display: "inline-flex", opacity, lineHeight: 0, color }}>
+      <Cmp size={size} color="currentColor" strokeWidth={strokeWidth} />
     </span>
   );
 };

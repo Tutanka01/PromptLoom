@@ -52,6 +52,9 @@ export const formSchema = z
     // "auto" = laisser le serveur choisir (défaut moteur); sinon un id de
     // GET /v1/voices, validé côté serveur (422 si incompatible).
     voice: z.string(),
+    // Apparence (palette Remotion) : "auto" = le LLM choisit librement ;
+    // sinon un id de GET /v1/capabilities -> art_directions.
+    art_direction: z.string(),
     callback_url: z
       .string()
       .trim()
@@ -61,6 +64,10 @@ export const formSchema = z
   })
   .refine((v) => !(v.production_mode === "cinematic" && v.render_engine === "manim"), {
     message: "Le mode cinématique exige Remotion.",
+    path: ["render_engine"],
+  })
+  .refine((v) => !(v.art_direction !== "auto" && v.render_engine === "manim"), {
+    message: "Une apparence imposée exige Remotion (Manim a un seul look).",
     path: ["render_engine"],
   })
   .refine((v) => !v.multilang || v.languages.length >= 1, {
@@ -93,6 +100,7 @@ export function makeDefaults(caps: EffectiveCaps): FormValues {
     visuals_max_assets: caps.limits.visualsMaxAssets.default,
     captions: caps.defaults.captionMode === "full" ? "full" : "off",
     voice: "auto",
+    art_direction: caps.defaults.artDirection,
     callback_url: "",
   };
 }
@@ -124,6 +132,8 @@ export function toRequest(v: FormValues, caps: EffectiveCaps, documentId?: strin
   if (v.theme?.trim()) body.theme = v.theme.trim();
   if (v.render_engine !== "auto") body.render_engine = v.render_engine;
   if (v.voice && v.voice !== "auto") body.voice = v.voice;
+  // Only sent when imposed: an older API ignores unknown fields anyway.
+  if (v.art_direction && v.art_direction !== "auto") body.art_direction = v.art_direction;
   if (v.callback_url?.trim()) body.callback_url = v.callback_url.trim();
   if (documentId) body.document_id = documentId;
 

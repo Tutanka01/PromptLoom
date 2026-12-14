@@ -48,6 +48,23 @@ export interface VisualOptions {
   max_assets?: number;
 }
 
+// Appearance of a Remotion video (GET /v1/capabilities -> art_directions).
+// "auto" lets the LLM choose the palette freely for the subject.
+export type ArtDirection = "auto" | (string & {});
+
+export interface ArtDirectionSwatch {
+  bg: string;
+  panel: string;
+  text: string;
+  accents: string[];
+}
+
+export interface ArtDirectionInfo {
+  id: string;
+  light: boolean;
+  swatch: ArtDirectionSwatch;
+}
+
 export interface VideoCreateRequest {
   prompt: string;
   theme?: string | null;
@@ -64,6 +81,8 @@ export interface VideoCreateRequest {
   voice?: string | null;
   // Uploaded source document (POST /v1/documents) the video explains.
   document_id?: string | null;
+  // Omit (or "auto") to let the LLM choose; a palette id imposes it.
+  art_direction?: ArtDirection;
   callback_url?: string | null;
 }
 
@@ -141,6 +160,8 @@ export interface CapabilitiesResponse {
   languages_by_profile: Record<string, string[]>;
   voice_selection_by_profile: Record<string, boolean>;
   render_engines: RenderEngine[];
+  // Absent on APIs that predate appearance selection.
+  art_directions?: ArtDirectionInfo[];
   features: {
     research: CapabilityFeature;
     stock_assets: CapabilityFeature;
@@ -159,6 +180,7 @@ export interface CapabilitiesResponse {
     caption_mode: CaptionMode;
     quality_profile: QualityProfile;
     render_engine: RenderEngine;
+    art_direction?: ArtDirection;
   };
 }
 
@@ -194,6 +216,9 @@ export interface VideoStatus {
   quality_profile?: string | null;
   render_engine?: string | null;
   production_mode?: string | null;
+  // Requested appearance ("auto" or a palette id); the palette actually used
+  // is in the report (appearance.effective).
+  art_direction?: string | null;
   progress: number;
   current_step?: string | null;
   error_message?: string | null;

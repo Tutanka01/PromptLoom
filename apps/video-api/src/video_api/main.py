@@ -125,6 +125,8 @@ def _status_response(job: VideoJob) -> VideoStatusResponse:
         quality_profile=job.quality_profile,
         render_engine=production.get("render_engine"),
         production_mode=production.get("mode"),
+        # Jobs created before the field existed ran with the LLM's free choice.
+        art_direction=production.get("art_direction", "auto") if production else None,
         attempt_number=job.attempt_number,
         max_attempts=job.max_attempts,
         last_repair_reason=job.last_repair_reason,

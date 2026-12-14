@@ -41,8 +41,8 @@ défaut **30** via `VIDEO_API_RENDER_FPS`). Le rendu est **silencieux**
 
 | Composant            | Props clés |
 |----------------------|------------|
-| `TitleScene`         | `title, subtitle?, accent?` |
-| `BulletScene`        | `title, bullets[2-5], caption?, accent?` |
+| `TitleScene`         | `title, subtitle?, accent?` (carte de section ; jamais en scène 1) |
+| `BulletScene`        | `title, bullets[2-5], icons?, caption?, accent?` (avec icônes : liste d'un côté, grand médaillon de l'icône en cours de l'autre) |
 | `FormulaScene`       | `title, formulas[1-3] (LaTeX/KaTeX), caption?` |
 | `CodeScene`          | `title, code, lang, codeTitle?, caption?` |
 | `PlotScene`          | `title, expr|points|curves[{expr\|points,label,dash?,color?}], markers?[{x,y,label?,guides?}], xRange, yRange? (omit → auto-fit), sweep?, area?, xLabel?, yLabel?` |
@@ -73,7 +73,28 @@ taille, bornée, à laquelle il tient dans la largeur sur N lignes ; `FitText`
 (primitives) l'applique. `TitleBar` tient toujours sur une ligne, `Caption` sur
 deux lignes équilibrées, un enfant texte de `Card` est ajusté automatiquement.
 Les scènes placent leur contenu dans la bande libre entre le titre et la
-légende (`STAGE_TOP`/`stageBottom`). Nœuds de `DiagramScene` dimensionnés à
+légende (`STAGE_TOP`/`stageBottom`).
+
+Échelle vidéo, pas diapositive : les plafonds typographiques (`fontSize` dans
+`tokens.ts` : texte 40, légende 32, titres 48/72 px à 1080p) et les bornes de
+chaque scène visent la lecture sur téléphone ; le contenu occupe la bande
+entière (courbes, grilles mémoire, couches, frises, barres, figures). Les nœuds
+de `DiagramScene` sont recentrés et étirés (×1,7 max par axe) pour remplir la
+bande quand le LLM les a groupés au milieu. Formules et code sont dimensionnés
+d'après leur longueur (le code ne revient jamais à la ligne).
+
+Titre de scène : `TitleBar` est un titre compact en haut à gauche (à droite en
+RTL). Chaque scène de la palette passe à `Shell` le moment d'apparition de son
+premier visuel (`reveal0`, en général son premier cue) : tant que rien n'est
+encore montré, le titre occupe le cadre en grand, centré, puis glisse à sa place
+quand le visuel arrive. Une scène ne s'ouvre donc plus sur une scène vide pendant
+que la narration l'introduit. En dessous d'environ 1,1 s d'avance, le titre part
+directement à sa place.
+
+Durée des apparitions : le début d'une apparition suit la narration (cue, en
+fraction de scène), mais sa durée est plafonnée en secondes (`w(frac, maxSec)`
+de `useP`, 0,7 s par défaut). Une fenêtre `p..p+0.1` durait 6-7 s dans une scène
+d'une minute : l'élément restait presque transparent et le cadre paraissait vide. Nœuds de `DiagramScene` dimensionnés à
 leur libellé (bornés par le voisin), flèches arrêtées au bord des cartes (pointe
 visible) et libellés d'arêtes affichés ; libellés de `TimelineScene`/`FlowScene`
 bornés à leur emplacement ; colonnes de `ComparisonScene` dimensionnées au
@@ -83,12 +104,15 @@ Côté Python, `normalize_remotion_blueprint` ne coupe plus un libellé au milie
 d'un mot : `_clip` coupe au dernier mot entier avec « … » et ses bornes sont
 larges (libellé de barre 40 caractères, légende 160), le rendu se chargeant de
 l'ajustement. Toute couleur hexadécimale d'un blueprint (`color`, `accent`)
-trop sombre pour les thèmes (tous sombres) est éclaircie à teinte constante
-jusqu'à un contraste 3:1 (`_readable_color`).
+illisible sur le thème choisi est corrigée à teinte constante jusqu'à un
+contraste 3:1 (`_readable_color`, voir « Direction artistique »).
 
 Transitions inter-scènes : le fond `AmbientBackground` reste persistant et des
 overlays de coupe (`minimal`, `editorial`, `cinematic`) sont poses a la frontiere
-des sequences. Les scenes ne se chevauchent pas : la voix muxee sequentiellement
+des sequences. L'enveloppe de chaque scène est courte (entrée ≤ 0,4 s, sortie
+≤ 0,3 s) : un long fondu à chaque scène se lit comme « diapo suivante ». La pause
+de voix de fin de scène (`VIDEO_API_VOICE_TAIL_PADDING`, 0,9 s) est tenue sur le
+visuel complet. Les scenes ne se chevauchent pas : la voix muxee sequentiellement
 reste exactement synchro. Les sous-titres sont une **piste unique continue**
 (`SubtitleTrack`) posee au niveau composition, au-dessus de toutes les scenes,
 donc elle ne fond jamais avec les transitions et ne depend pas des beats.
@@ -132,12 +156,29 @@ partielle.
 ### Direction artistique (thèmes bornés)
 
 Le blueprint choisit une palette via le champ `art_direction` (un de `default`,
-`blueprint`, `forest`, `synthwave`, `carbon`, `plum` — defini dans `THEMES` de
-`remotion/src/style/tokens.ts`, miroir Python `REMOTION_THEMES`, parite testee).
-`default` reproduit exactement l'ancien look dark-academic ; un thème invalide est
-ramene a `default` (`normalize_remotion_blueprint`). Le LLM en choisit un selon le
-sujet/ton ; c'est une palette par video, complementaire de `accent` (toujours par
-scene).
+`blueprint`, `forest`, `synthwave`, `carbon`, `plum`, `paper` — defini dans
+`THEMES` de `remotion/src/style/tokens.ts`, miroir Python `REMOTION_THEMES`,
+parite testee). `default` reproduit l'ancien look dark-academic ; un thème
+invalide est ramene a `default` (`normalize_remotion_blueprint`). Le LLM en
+choisit un selon le sujet/ton ; c'est une palette par video, complementaire de
+`accent` (toujours par scene). En generation deux passes, `art_direction` vient
+du plan (il etait perdu entre le plan et le blueprint final jusqu'au 2026-09-26 :
+toutes les videos sortaient en `default`).
+
+`paper` est le seul thème clair (encre sur papier chaud, `LIGHT_THEMES` /
+`LIGHT_REMOTION_THEMES`) ; le prompt le recommande quand le job explique un PDF,
+dont les figures blanches s'y posent naturellement. `applyThemeVars` y bascule
+aussi les ombres (`shadows.card`/`shadows.lift`), les points du fond (`--dot`)
+et les overlays de coupe (`multiply` au lieu de `screen`). Les surfaces sombres
+dans tous les thèmes (terminal, `CodeCard`, pastille de sous-titres, texte sur
+photo) posent `ON_DARK`, qui garde `colors.text`/`colors.muted` clairs.
+
+Couleurs du LLM : un hex des « palette hints » du prompt (`#3A86FF`, `#FFBE0B`,
+`#06D6A0`, `#9B5DE5`, `#FB5607`) devient le jeton de thème correspondant
+(`var(--c-user, #3A86FF)`…), donc suit la palette choisie ; un autre hex est
+eclairci sur les thèmes sombres ou assombri sur `paper` jusqu'a un contraste 3:1
+(`_readable_color`). `Icon` applique sa couleur via CSS (`currentColor`), ce qui
+permet les jetons de thème.
 
 Mecanique : `colors.*` sont des variables CSS (`var(--c-x, <defaut>)`) ; la racine
 `MainComposition` pose les `--c-*` du thème actif via `applyThemeVars(theme)`. Les

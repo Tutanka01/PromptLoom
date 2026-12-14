@@ -1,7 +1,7 @@
 import React from "react";
-import { AbsoluteFill } from "remotion";
+import { AbsoluteFill, useCurrentFrame, useVideoConfig } from "remotion";
 import { fitText } from "../style/fit";
-import { alpha, colors, fonts, fontSize, mu, mx, my, WIDTH, HEIGHT } from "../style/tokens";
+import { alpha, colors, fonts, fontSize, mu, mx, my, ON_DARK, shadows, WIDTH, HEIGHT } from "../style/tokens";
 
 /**
  * Reusable visual primitives — the component library the generator composes.
@@ -9,7 +9,7 @@ import { alpha, colors, fonts, fontSize, mu, mx, my, WIDTH, HEIGHT } from "../st
  * with CSS/SVG so it renders crisply and is trivial for an LLM to parameterize.
  */
 
-const shadow = "0 6px 18px rgba(0,0,0,0.34)";
+const shadow = shadows.card;
 
 /**
  * A label sized to its box: the largest font size in [min, max] at which the
@@ -96,35 +96,85 @@ export const Background: React.FC = () => {
   );
 };
 
-/** Scene title, always on ONE line: a long title shrinks instead of wrapping
- * into the content below it. */
-export const TitleBar: React.FC<{ label: string; opacity?: number }> = ({
+// Scene title geometry. At rest the title is a compact heading anchored top-left
+// (top-right in RTL): content, not the title, owns the frame. The band it
+// leaves free starts at TITLE_STAGE_TOP (scenes lay out below it).
+const KICKER_TOP = 44;
+const KICKER_INSET = 96;
+const KICKER_MAX = 46;
+const HERO_MAX = 92;
+const TICK = 6;
+const TICK_GAP = 20;
+export const TITLE_STAGE_TOP = 140;
+
+const clamp01 = (v: number): number => Math.max(0, Math.min(1, v));
+const smooth01 = (t: number): number => t * t * (3 - 2 * t);
+
+/**
+ * Scene title, always on ONE line (a long title shrinks instead of wrapping).
+ *
+ * `heroUntil` (frames) turns the opening of the scene into a title card: while
+ * the narrator introduces the scene and nothing else is on screen yet, the title
+ * is shown large and centred, then glides into its compact top-left place just
+ * as the first visual appears at `heroUntil`. Below ~1.1 s of lead time the
+ * title simply starts in place. The horizontal position uses
+ * `paddingInlineStart`, so the same motion mirrors correctly in an RTL video.
+ */
+export const TitleBar: React.FC<{ label: string; opacity?: number; accent?: string; heroUntil?: number }> = ({
   label,
   opacity = 1,
-}) => (
-  <div style={{ position: "absolute", top: mu(0.34), width: WIDTH, opacity }}>
+  accent = colors.user,
+  heroUntil = 0,
+}) => {
+  const frame = useCurrentFrame();
+  const { fps } = useVideoConfig();
+  const kicker = fitText(label, { width: WIDTH - 2 * KICKER_INSET - TICK - TICK_GAP, maxLines: 1, max: KICKER_MAX, min: 28, weight: 700 });
+  const hero = fitText(label, { width: WIDTH - 280, maxLines: 1, max: HERO_MAX, min: kicker.fontSize, weight: 700 });
+  const glide = Math.round(0.55 * fps);
+  const hasHero = heroUntil >= 1.1 * fps && hero.fontSize > kicker.fontSize;
+  const k = hasHero ? smooth01(clamp01((frame - (heroUntil - glide)) / glide)) : 1;
+  const size = hero.fontSize + (kicker.fontSize - hero.fontSize) * k;
+  // Width of the one-line title at `size` (text width scales with font size).
+  const textW = kicker.fontSize > 0 ? (kicker.width / kicker.fontSize) * size : 0;
+  const heroInset = Math.max(KICKER_INSET, (WIDTH - textW - TICK - TICK_GAP) / 2);
+  const inset = heroInset + (KICKER_INSET - heroInset) * k;
+  const heroTop = HEIGHT / 2 - size * 0.62;
+  const top = heroTop + (KICKER_TOP - heroTop) * k;
+  // A slow push while the title holds the frame keeps the card alive.
+  const breathe = hasHero ? 1 + 0.025 * (1 - k) * clamp01(frame / Math.max(1, heroUntil)) : 1;
+  return (
     <div
       style={{
-        textAlign: "center",
-        color: colors.text,
-        fontFamily: fonts.sans,
-        fontSize: fitText(label, { width: mu(12.5), maxLines: 1, max: fontSize.h2 + 4, min: 30, weight: 700 }).fontSize,
-        fontWeight: 700,
-        whiteSpace: "nowrap",
+        position: "absolute",
+        left: 0,
+        top,
+        width: WIDTH,
+        paddingInlineStart: inset,
+        boxSizing: "border-box",
+        display: "flex",
+        alignItems: "center",
+        gap: TICK_GAP,
+        opacity,
+        transform: breathe !== 1 ? `scale(${breathe})` : undefined,
       }}
     >
-      {label}
+      <div style={{ width: TICK, height: size * 0.8, borderRadius: TICK / 2, background: accent, flexShrink: 0 }} />
+      <div
+        style={{
+          color: colors.text,
+          fontFamily: fonts.sans,
+          fontSize: size,
+          fontWeight: 700,
+          lineHeight: 1.15,
+          letterSpacing: "-0.01em",
+          whiteSpace: "nowrap",
+        }}
+      >
+        {label}
+      </div>
     </div>
-    <div
-      style={{
-        height: 2,
-        width: mu(12.5),
-        margin: `${mu(0.18)}px auto 0`,
-        backgroundColor: "#2D3646",
-      }}
-    />
-  </div>
-);
+  );
+};
 
 type BoxProps = {
   x: number;
@@ -218,15 +268,19 @@ export const Card: React.FC<BoxProps> = ({
   </div>
 );
 
-/** Monospace, darker card for code/registers (code_card). */
+/** Monospace, darker card for code/registers (code_card). The card stays dark
+ * in every theme, so its text uses the ON_DARK colours (CSS variables inherit
+ * through the wrapper to the absolutely-positioned card). */
 export const CodeCard: React.FC<BoxProps> = (props) => (
-  <Card
-    {...props}
-    fill={props.fill ?? "#111722"}
-    radius={props.radius ?? 0.1}
-    mono
-    fontPx={props.fontPx ?? fontSize.code}
-  />
+  <div style={ON_DARK}>
+    <Card
+      {...props}
+      fill={props.fill ?? "#111722"}
+      radius={props.radius ?? 0.1}
+      mono
+      fontPx={props.fontPx ?? fontSize.code}
+    />
+  </div>
 );
 
 export const Pill: React.FC<{
@@ -296,7 +350,7 @@ export const KernelBadge: React.FC<{
           height: r * 1.35,
           borderRadius: "50%",
           border: `2px solid ${colors.kernel}`,
-          background: "#2A220B",
+          background: alpha(colors.kernel, 0.14),
           display: "flex",
           alignItems: "center",
           justifyContent: "center",
@@ -485,6 +539,7 @@ export const Terminal: React.FC<{
         width: mu(w),
         height: mu(h),
         borderRadius: mu(0.16),
+        ...ON_DARK,
         background: "#101722",
         border: `2px solid ${colors.user}`,
         opacity,

@@ -42,7 +42,7 @@ The blueprint composes these by `{component, props}`. Signatures: see
 
 | Component | When the narration is about… |
 |---|---|
-| `TitleScene` | opening a video/section |
+| `TitleScene` | a mid-video section card (never scene 1: open cold on the hook) |
 | `BulletScene` | a list / definition / recap |
 | `FormulaScene` | equations, a derivation (KaTeX) |
 | `CodeScene` | code / algorithms (Shiki, line-by-line) |
@@ -98,7 +98,7 @@ Positioning uses Manim-style coordinates mapped to pixels via `style/tokens`
 | Component | Signature (key props) | Use for |
 |---|---|---|
 | `FitText` | `text, width, maxLines, max, min?, height?, weight, color, align` | any LLM-written label in a fixed box: largest size that fits (`fitText`/`fitTogether` from `style/fit` give the size) |
-| `TitleBar` | `label, opacity` | scene title + underline (one line, shrinks to fit) |
+| `TitleBar` | `label, opacity, accent?, heroUntil?` | compact top-left scene title with an accent tick (one line, shrinks to fit); `heroUntil` (frames) shows it large and centred until the first visual |
 | `Card` | `x, y, w, h, accent, glow, opacity, fontPx, children` | a labelled node (any concept box); a string child is fitted to the card |
 | `CodeCard` | Card, mono | short mono label |
 | `Pill` | `x, y, w, label, color, opacity` | small tag / quantity chip |

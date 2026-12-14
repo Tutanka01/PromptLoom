@@ -22,7 +22,7 @@ import math
 import re
 from typing import Any
 
-from video_api.schemas import REMOTION_PALETTE, REMOTION_THEMES, RemotionBlueprint
+from video_api.schemas import LIGHT_REMOTION_THEMES, REMOTION_PALETTE, REMOTION_THEMES, RemotionBlueprint
 
 logger = logging.getLogger(__name__)
 
@@ -169,7 +169,7 @@ _COMPONENT_ALIASES = {
 }
 
 _PALETTE_LINE = (
-    "- TitleScene:   { title: str, subtitle?: str, accent?: \"#hex\" }  — open a video/section\n"
+    "- TitleScene:   { title: str, subtitle?: str, accent?: \"#hex\" }  — a section card; NEVER scene 1 (every scene title is already shown large at its start)\n"
     "- BulletScene:  { title: str, bullets: [str, ...(2-5)], icons?: [icon_name|null per bullet], caption?: str, accent?: \"#hex\" }\n"
     "- FormulaScene: { title: str, formulas: [latex_str, ...(1-3)], caption?: str }\n"
     "      latex example: \"f'(x) = \\\\lim_{h \\\\to 0} \\\\frac{f(x+h)-f(x)}{h}\" (escape backslashes for JSON)\n"
@@ -212,6 +212,27 @@ _PALETTE_LINE = (
     "      A separate expert step writes bespoke React/Remotion code for it. Prefer palette components."
 )
 
+# Neutral one-line description of each palette, listed to the LLM in
+# alphabetical order. Under art_direction "auto" the model chooses freely: no
+# palette is recommended, featured first or presented as the fallback.
+_THEME_DESCRIPTIONS = {
+    "blueprint": "dark, technical blue",
+    "carbon": "dark, high-contrast neutral greys",
+    "default": "dark navy, academic, vivid accents; the name is historical, not a recommendation",
+    "forest": "dark, natural greens",
+    "paper": "light, ink on warm paper",
+    "plum": "dark, warm plum tones",
+    "synthwave": "dark, retro neon",
+}
+_ART_DIRECTION_ENUM = " | ".join(sorted(REMOTION_THEMES))
+_ART_DIRECTION_RULE = (
+    "- ART DIRECTION: if production_context.art_direction names a palette (anything other than \"auto\"),\n"
+    "  set \"art_direction\" to exactly that value. Otherwise choose freely the palette that suits this\n"
+    "  subject and tone — none is preferred and none is a fallback: "
+    + "; ".join(f"{name} ({_THEME_DESCRIPTIONS[name]})" for name in sorted(REMOTION_THEMES))
+    + ".\n  It recolours the whole video; pick ONE for the entire blueprint."
+)
+
 REMOTION_SYSTEM_PROMPT = f"""You are a STEM explainer-video director. Design a short narrated video as STRICT JSON.
 The video is rendered by composing a fixed library of tested React (Remotion) scene components — you
 choose a component and its props per scene; you do NOT write code.
@@ -228,7 +249,7 @@ Return ONLY one JSON object (no prose, no markdown fences) with this shape:
   "teaching_goal": "one sentence",
   "learning_objectives": ["1 to 5 concise objectives"],
   "style_notes": "visual style in one or two sentences",
-  "art_direction": "default | blueprint | forest | synthwave | carbon | plum",
+  "art_direction": "{_ART_DIRECTION_ENUM}",
   "scenes": [
     {{ "key": "Scene1_HookEN", "title": "short scene title",
        "narration": "full spoken sentences for this scene (this is the spine)",
@@ -245,8 +266,10 @@ Components and their props:
 
 Rules:
 - The narration is the spine; each scene's visual MUST match what is spoken at that moment.
-- Open with a visually active hook and end with a concise BulletScene recap. A short TitleScene is
-  allowed, but a ComparisonScene, exact ImageScene/FootageScene, or Custom hook is often stronger.
+- COLD OPEN: scene 1 is the hook itself — a question, surprising fact, concrete contrast or exact
+  real-world image (QuoteScene, ComparisonScene, exact ImageScene/FootageScene, or Custom). Never open
+  with a TitleScene: each scene's title is already shown large while its narration starts. End with a
+  concise BulletScene recap.
 - Scene keys are ordered Scene1_..., Scene2_..., each ending in EN (e.g. Scene3_LimitEN).
 - Choose the component that fits the sentence: equations->FormulaScene, a function/data->PlotScene,
   code->CodeScene, relationships/systems->DiagramScene, lists/definitions->BulletScene,
@@ -275,10 +298,7 @@ Rules:
 - When research_context.figures is present, the video explains the user's document: show its 2-4 most
   explanatory figures with FigureScene (existing figure ids only, each figure at most once) and make the
   narration walk through what each figure shows. Never use FigureScene without research_context.figures.
-- ART DIRECTION: set "art_direction" to the palette that best fits the subject/tone — default
-  (neutral dark academic), blueprint (engineering/technical blue), forest (biology/nature/green),
-  synthwave (retro, high-energy neon), carbon (high-contrast neutral), plum (warm humanities/design).
-  When unsure, use "default". It recolours the whole video; pick ONE for the entire blueprint.
+{_ART_DIRECTION_RULE}
 Palette hints: user=#3A86FF, gold=#FFBE0B, success=#06D6A0, purple=#9B5DE5, danger=#FB5607."""
 
 
@@ -318,6 +338,19 @@ def _clip(value: Any, limit: int) -> str:
 _HEX_COLOR_RE = re.compile(r"^#?([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
 # WCAG 2.x 3:1 contrast for graphics against the darkest theme background.
 _MIN_LUMINANCE = 0.115
+# ... and against the paper background (#F6F1E7, luminance ~0.88) of the light
+# theme: (0.88 + 0.05) / (L + 0.05) >= 3  <=>  L <= 0.26.
+_MAX_LUMINANCE_ON_LIGHT = 0.26
+# The "Palette hints" hexes the prompts give the model are the default theme's
+# tokens. Mapped back to the token, they follow the video's art direction
+# (a synthwave or paper video gets its own blue, not the default one).
+_THEME_TOKEN_BY_HEX = {
+    "3A86FF": "user",
+    "FFBE0B": "kernel",
+    "06D6A0": "success",
+    "9B5DE5": "purple",
+    "FB5607": "danger",
+}
 
 
 def _luminance(r: float, g: float, b: float) -> float:
@@ -327,11 +360,15 @@ def _luminance(r: float, g: float, b: float) -> float:
     return 0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
 
 
-def _readable_color(value: Any) -> Any:
-    """Every theme is dark, so an LLM colour like navy ``#1e3a8a`` (a node's
-    icon and accent line) vanishes into the background. Raise the lightness of
-    a too-dark hex colour, keeping its hue, until it reaches 3:1 contrast.
-    Other values (theme tokens, CSS names) pass through."""
+def _readable_color(value: Any, light: bool = False) -> Any:
+    """Keep an LLM hex colour (a node's icon and accent line) readable on the
+    video's theme.
+
+    A palette-hint hex becomes the matching theme token (``var(--c-user, ...)``)
+    so it follows the art direction. Otherwise, on the dark themes a too-dark
+    colour like navy ``#1e3a8a`` is lightened, and on the light ``paper`` theme
+    a too-light one like ``#FFD166`` is darkened, keeping the hue, until it
+    reaches 3:1 contrast. Other values (theme tokens, CSS names) pass through."""
     if not isinstance(value, str):
         return value
     match = _HEX_COLOR_RE.match(value.strip())
@@ -340,25 +377,35 @@ def _readable_color(value: Any) -> Any:
     digits = match.group(1)
     if len(digits) == 3:
         digits = "".join(c * 2 for c in digits)
+    token = _THEME_TOKEN_BY_HEX.get(digits.upper())
+    if token:
+        return f"var(--c-{token}, #{digits.upper()})"
     r, g, b = (int(digits[i:i + 2], 16) / 255 for i in (0, 2, 4))
-    if _luminance(r, g, b) >= _MIN_LUMINANCE:
-        return value
-    hue, light, sat = colorsys.rgb_to_hls(r, g, b)
-    while light < 0.92 and _luminance(r, g, b) < _MIN_LUMINANCE:
-        light = min(0.92, light + 0.02)
-        r, g, b = colorsys.hls_to_rgb(hue, light, sat)
+    hue, lightness, sat = colorsys.rgb_to_hls(r, g, b)
+    if light:
+        if _luminance(r, g, b) <= _MAX_LUMINANCE_ON_LIGHT:
+            return value
+        while lightness > 0.05 and _luminance(r, g, b) > _MAX_LUMINANCE_ON_LIGHT:
+            lightness = max(0.05, lightness - 0.02)
+            r, g, b = colorsys.hls_to_rgb(hue, lightness, sat)
+    else:
+        if _luminance(r, g, b) >= _MIN_LUMINANCE:
+            return value
+        while lightness < 0.92 and _luminance(r, g, b) < _MIN_LUMINANCE:
+            lightness = min(0.92, lightness + 0.02)
+            r, g, b = colorsys.hls_to_rgb(hue, lightness, sat)
     return "#{:02X}{:02X}{:02X}".format(*(round(c * 255) for c in (r, g, b)))
 
 
-def _readable_colors(value: Any) -> Any:
+def _readable_colors(value: Any, light: bool = False) -> Any:
     """Apply :func:`_readable_color` to every ``color``/``accent`` in props."""
     if isinstance(value, dict):
         return {
-            key: _readable_color(item) if key in {"color", "accent"} else _readable_colors(item)
+            key: _readable_color(item, light) if key in {"color", "accent"} else _readable_colors(item, light)
             for key, item in value.items()
         }
     if isinstance(value, list):
-        return [_readable_colors(item) for item in value]
+        return [_readable_colors(item, light) for item in value]
     return value
 
 
@@ -954,6 +1001,54 @@ def _normalise_props(scene: dict[str, Any], degradations: list[str] | None = Non
     return props
 
 
+def apply_art_direction(blueprint: Any, requested: str) -> bool:
+    """Impose the appearance requested by the job (``art_direction`` of the
+    create request) on a Remotion blueprint, whatever the LLM chose.
+
+    ``"auto"`` keeps the LLM's choice. Otherwise the palette is overwritten and
+    every prop colour is re-read for it: normalisation made the LLM's hex
+    colours readable on the palette the LLM had picked, which may be dark while
+    the imposed one is light (or the reverse). Runs after generation, repair
+    and translation alike, so a forced palette can never be lost. Returns True
+    when the blueprint was changed."""
+    if requested in {"", "auto"} or not hasattr(blueprint, "art_direction"):
+        return False
+    if requested not in REMOTION_THEMES:
+        raise ValueError(f"unknown art_direction {requested!r}")
+    light = requested in LIGHT_REMOTION_THEMES
+    changed = blueprint.art_direction != requested
+    blueprint.art_direction = requested
+    for scene in blueprint.scenes:
+        props = getattr(scene, "props", None)
+        if isinstance(props, dict):
+            fixed = _readable_colors(props, light=light)
+            if fixed != props:
+                scene.props = fixed
+                changed = True
+    return changed
+
+
+def enforce_cold_open(outline_scenes: list[dict[str, Any]]) -> bool:
+    """Turn an outline that opens on a TitleScene into a cold open.
+
+    Runs on the two-pass OUTLINE, before any narration exists: scene 1 becomes a
+    QuoteScene — the hook stated as a one-line headline — and its goal is told
+    so, which the per-scene writer then honours. A title card as the first
+    scene is dead air (the Shell already shows every scene title large while
+    its narration starts). Returns True when the outline was changed."""
+    if len(outline_scenes) < 2 or outline_scenes[0].get("component") != "TitleScene":
+        return False
+    first = outline_scenes[0]
+    first["component"] = "QuoteScene"
+    goal = str(first.get("goal") or "").strip()
+    first["goal"] = (
+        "Cold open: state the video's hook as ONE short, striking headline (a question or a surprising "
+        "claim) in `quote`, and make the narration pose that question before any definition."
+        + (f" {goal}" if goal else "")
+    )
+    return True
+
+
 def _normalise_component(value: Any) -> str:
     raw = str(value or "").strip()
     if raw in _ALLOWED_COMPONENTS:
@@ -1021,7 +1116,7 @@ def normalize_remotion_blueprint(data: Any, target_duration_seconds: int) -> dic
         props = _normalise_props(scene, degradations)
         if isinstance(props.get("caption"), str):
             props["caption"] = _clip(props["caption"], 160)
-        scene["props"] = _readable_colors(props)
+        scene["props"] = _readable_colors(props, light=coerced["art_direction"] in LIGHT_REMOTION_THEMES)
         scene["beats"] = _norm_beats(scene.get("beats") or scene.get("anchors") or scene.get("cues"))
         raw_source_ids = scene.get("source_ids") or scene.get("sources") or []
         if isinstance(raw_source_ids, str):
@@ -1060,7 +1155,7 @@ Return ONLY one JSON object (no prose, no fences):
   "teaching_goal": "one sentence",
   "learning_objectives": ["1 to 5 concise objectives"],
   "style_notes": "visual style in one or two sentences",
-  "art_direction": "default | blueprint | forest | synthwave | carbon | plum",
+  "art_direction": "{_ART_DIRECTION_ENUM}",
   "scenes": [
     {{ "key": "Scene1_HookEN", "title": "short scene title",
        "component": "<ComponentName>", "duration_seconds": <int>,
@@ -1075,10 +1170,12 @@ Available components (props come later; pick by what the scene shows):
 {_PALETTE_LINE}
 
 Rules:
-- Plan the explanation from intuition, to mechanism, to transfer or recap. Scene 1 is a visually
-  active hook built around a question, surprising fact, exact real-world image, or concrete contrast;
+- Plan the explanation from intuition, to mechanism, to transfer or recap. Scene 1 is a COLD OPEN:
+  the hook itself, built around a question, surprising fact, exact real-world image, or concrete
+  contrast (QuoteScene, ComparisonScene, ImageScene/FootageScene or Custom) — never a TitleScene;
   the last scene is a BulletScene recap of the key takeaways.
-- A short TitleScene is allowed but not mandatory. Scene keys ordered Scene1_...EN, Scene2_...EN.
+- Every scene's title is shown large while its narration begins, so a TitleScene is rarely needed
+  (a section card mid-video at most). Scene keys ordered Scene1_...EN, Scene2_...EN.
 - AT MOST 2 BulletScene in the whole video (recap included). Every idea with structure gets a
   structural component: contrast->ComparisonScene, layers->LayeredSystemScene, ordered process->
   TimelineScene or FlowScene, function/data->PlotScene, equations->FormulaScene, code->CodeScene,
@@ -1093,9 +1190,7 @@ Rules:
   structural visual is possible. Use a varied motion-led mix. If stock media is allowed and an
   observable real-world anchor exists, plan 1-2 precise ImageScene/FootageScene scenes whose media is
   discussed by the narration; otherwise prefer bespoke or structural motion, never generic B-roll.
-- Set "art_direction" to the palette that best fits the subject/tone: default (neutral dark
-  academic), blueprint (engineering blue), forest (biology/nature green), synthwave (retro neon),
-  carbon (high-contrast neutral), plum (warm humanities). One palette for the whole video; default if unsure.
+{_ART_DIRECTION_RULE}
 - Respect the duration_policy scene count and per-scene durations handed in the user message."""
 
 REMOTION_SCENE_PROMPT = f"""You write ONE scene of a STEM explainer video, as STRICT JSON.

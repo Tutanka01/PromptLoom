@@ -464,12 +464,17 @@ the render):
      `TextReveal`, `TypewriterText`, `BlurReveal`, `ScaleBounce`,
      `MemoryGrid` (cells: memory/page-tables/registers), `FlowToken` (packet on
      a path), `BarChart`, `Counter`.
-   - Layout: `TitleBar`, `Card`, `CodeCard`, `Pill`, `KernelBadge`, `HardwareBox`,
+   - Layout: `TitleBar` (compact top-left title; `heroUntil={frames}` shows it
+     large and centred until the first visual), `TITLE_STAGE_TOP` (px below
+     which content goes), `Card`, `CodeCard`, `Pill`, `KernelBadge`, `HardwareBox`,
      `Zone`, `Arrow`, `Terminal`, `CrossMark`, `Caption`, `Background`, `FitText`.
    - Text fitting: `fitText`, `fitTogether`, `measureText`, `wrapText` — size any
      label that sits in a fixed box instead of hard-coding a font size.
-   - Tokens/coords: `colors`, `fonts`, `fontSize`, `DIM_OPACITY`, `mx`, `my`,
-     `mu`, `atCenter`, `WIDTH`, `HEIGHT`.
+   - Tokens/coords: `colors`, `fonts`, `fontSize`, `shadows`, `ON_DARK`,
+     `DIM_OPACITY`, `mx`, `my`, `mu`, `atCenter`, `WIDTH`, `HEIGHT`. The theme can
+     be light (`paper`): take every colour from `colors`, never a hard-coded
+     hex/white/black; spread `ON_DARK` on a surface kept dark (terminal) so the
+     text inside stays light; `shadows.card` for drop shadows.
    - Beats: `beat`, `appear`, `dimAt`, `tailFade`.
 
 ```tsx

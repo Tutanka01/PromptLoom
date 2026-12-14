@@ -98,10 +98,10 @@ export const Plot: React.FC<{
   showTicks = true,
 }) => {
   const clipId = React.useId().replace(/[^a-zA-Z0-9_-]/g, "");
-  const padL = showTicks ? 84 : 48;
+  const padL = showTicks ? 104 : 52;
   const padR = 30;
-  const padT = 30;
-  const padB = showTicks ? 66 : 48;
+  const padT = 40;
+  const padB = showTicks ? 84 : 52;
   const [xMin, xMax] = xRange;
 
   const list: PlotSeries[] =
@@ -161,7 +161,7 @@ export const Plot: React.FC<{
     );
     if (showTicks && sx(x) > padL + 8) {
       ticks.push(
-        <text key={`tx${x}`} x={sx(x)} y={height - padB + 32} textAnchor="middle" style={{ fill: colors.muted }} fontSize={20} fontFamily={fonts.sans}>
+        <text key={`tx${x}`} x={sx(x)} y={height - padB + 38} textAnchor="middle" style={{ fill: colors.muted }} fontSize={25} fontFamily={fonts.sans}>
           {fmt(x)}
         </text>,
       );
@@ -173,7 +173,7 @@ export const Plot: React.FC<{
     );
     if (showTicks && sy(y) < height - padB - 6) {
       ticks.push(
-        <text key={`ty${y}`} x={padL - 14} y={sy(y) + 7} textAnchor="end" style={{ fill: colors.muted }} fontSize={20} fontFamily={fonts.sans}>
+        <text key={`ty${y}`} x={padL - 16} y={sy(y) + 9} textAnchor="end" style={{ fill: colors.muted }} fontSize={25} fontFamily={fonts.sans}>
           {fmt(y)}
         </text>,
       );
@@ -260,10 +260,10 @@ export const Plot: React.FC<{
       {xMin < 0 && xMax > 0 && (
         <line x1={yAxisX} y1={padT} x2={yAxisX} y2={height - padB} style={{ stroke: colors.muted }} strokeWidth={1.5} opacity={0.8} />
       )}
-      <text x={width - padR} y={height - padB + (showTicks ? 60 : 32)} textAnchor="end" style={{ fill: colors.muted }} fontSize={22} fontFamily={fonts.sans} fontWeight={600}>
+      <text x={width - padR} y={height - padB + (showTicks ? 76 : 38)} textAnchor="end" style={{ fill: colors.muted }} fontSize={28} fontFamily={fonts.sans} fontWeight={600}>
         {xLabel}
       </text>
-      <text x={padL + 10} y={padT - 8} style={{ fill: colors.muted }} fontSize={22} fontFamily={fonts.sans} fontWeight={600}>
+      <text x={padL + 10} y={padT - 10} style={{ fill: colors.muted }} fontSize={28} fontFamily={fonts.sans} fontWeight={600}>
         {yLabel}
       </text>
 
@@ -312,17 +312,17 @@ export const Plot: React.FC<{
           <g key={`m${i}`} opacity={op}>
             {m.guides && (
               <>
-                <text x={padL - 14} y={sy(m.y) + 7} textAnchor="end" style={{ fill: mc }} fontSize={21} fontFamily={fonts.sans} fontWeight={700}>
+                <text x={padL - 16} y={sy(m.y) + 9} textAnchor="end" style={{ fill: mc }} fontSize={25} fontFamily={fonts.sans} fontWeight={700}>
                   {fmt(m.y)}
                 </text>
-                <text x={sx(m.x)} y={height - padB + 32} textAnchor="middle" style={{ fill: mc }} fontSize={21} fontFamily={fonts.sans} fontWeight={700}>
+                <text x={sx(m.x)} y={height - padB + 38} textAnchor="middle" style={{ fill: mc }} fontSize={25} fontFamily={fonts.sans} fontWeight={700}>
                   {fmt(m.x)}
                 </text>
               </>
             )}
             <circle cx={sx(m.x)} cy={sy(m.y)} r={9} style={{ fill: mc, stroke: colors.bg }} strokeWidth={3} />
             {m.label && (
-              <text x={sx(m.x) + 16} y={sy(m.y) - 14} style={{ fill: colors.text }} fontSize={24} fontFamily={fonts.sans} fontWeight={700}>
+              <text x={sx(m.x) + 18} y={sy(m.y) - 16} style={{ fill: colors.text }} fontSize={30} fontFamily={fonts.sans} fontWeight={700}>
                 {m.label}
               </text>
             )}
@@ -338,10 +338,10 @@ export const Plot: React.FC<{
       {legendEntries.length > 0 && (
         <g>
           <rect
-            x={width - padR - 236}
+            x={width - padR - 296}
             y={padT + 10}
-            width={226}
-            height={legendEntries.length * 34 + 14}
+            width={286}
+            height={legendEntries.length * 42 + 18}
             rx={10}
             style={{ fill: alpha(colors.panel, 0.85), stroke: colors.edge }}
             strokeWidth={1}
@@ -349,16 +349,16 @@ export const Plot: React.FC<{
           {legendEntries.map((e, i) => (
             <g key={i}>
               <line
-                x1={width - padR - 220}
-                y1={padT + 34 + i * 34}
-                x2={width - padR - 188}
-                y2={padT + 34 + i * 34}
+                x1={width - padR - 278}
+                y1={padT + 40 + i * 42}
+                x2={width - padR - 240}
+                y2={padT + 40 + i * 42}
                 style={{ stroke: e.color }}
                 strokeWidth={4}
                 strokeLinecap="round"
                 strokeDasharray={e.dash ? "8 6" : undefined}
               />
-              <text x={width - padR - 176} y={padT + 41 + i * 34} style={{ fill: colors.text }} fontSize={21} fontFamily={fonts.sans}>
+              <text x={width - padR - 226} y={padT + 49 + i * 42} style={{ fill: colors.text }} fontSize={26} fontFamily={fonts.sans}>
                 {e.label}
               </text>
             </g>

@@ -54,8 +54,10 @@ export const alpha = (color: string, a: number): string =>
 /**
  * Bounded art-direction palettes. The LLM picks one per video (`art_direction`
  * in the blueprint); `default` reproduces the original look exactly. Keep the
- * keys in sync with `REMOTION_THEMES` in schemas.py (parity-tested). All themes
- * are dark so the focus/dim model, drop shadows and ambient glows stay readable.
+ * keys in sync with `REMOTION_THEMES` in schemas.py (parity-tested). `paper` is
+ * the only light theme (listed in LIGHT_THEMES): shadows, background dots and
+ * cut overlays switch with it, and text sitting on a surface that stays dark in
+ * every theme (terminal, subtitles, photos) uses ON_DARK.
  */
 export const THEMES = {
   default: { ...DEFAULT_PALETTE },
@@ -64,11 +66,19 @@ export const THEMES = {
   synthwave: { bg: "#120A1F", bgTop: "#1A0F2E", panel: "#241541", panel2: "#321E57", edge: "#432A6E", text: "#F3EAFF", muted: "#A595C2", user: "#36E2EC", kernel: "#FFD300", success: "#2BF5A0", danger: "#FF4D8D", hardware: "#7E6CA8", purple: "#C77DFF" },
   carbon: { bg: "#0A0A0B", bgTop: "#121214", panel: "#18181B", panel2: "#232328", edge: "#34343B", text: "#F4F4F5", muted: "#9A9AA3", user: "#60A5FA", kernel: "#F59E0B", success: "#22C55E", danger: "#EF4444", hardware: "#71717A", purple: "#A78BFA" },
   plum: { bg: "#160C16", bgTop: "#1F1020", panel: "#2A1530", panel2: "#3A1E40", edge: "#512A56", text: "#FBEFF6", muted: "#B596AE", user: "#F072B6", kernel: "#FFC15E", success: "#5FD0A0", danger: "#FF6B6B", hardware: "#8A6E84", purple: "#C18BE0" },
+  // Light "printed page": ink on warm paper. Accents are darkened so lines,
+  // icons and large text keep >= 3:1 contrast on the paper background; the
+  // figures of an uploaded PDF (white) sit on it naturally.
+  paper: { bg: "#F6F1E7", bgTop: "#FBF8F2", panel: "#FFFFFF", panel2: "#EFE8DA", edge: "#D6CCBA", text: "#1D2433", muted: "#5B6270", user: "#1F5FD1", kernel: "#A86400", success: "#0B7F61", danger: "#C23E14", hardware: "#6B7280", purple: "#6D3FC4" },
 } satisfies Record<string, Record<ColorKey, string>>;
 
 export type ThemeName = keyof typeof THEMES;
 
 export const THEME_NAMES = Object.keys(THEMES) as ThemeName[];
+
+export const LIGHT_THEMES: ReadonlySet<string> = new Set(["paper"]);
+
+export const isLightTheme = (theme?: string): boolean => LIGHT_THEMES.has(theme ?? "default");
 
 /**
  * CSS custom properties for one theme, to spread into the root element's style.
@@ -76,13 +86,37 @@ export const THEME_NAMES = Object.keys(THEMES) as ThemeName[];
  * render.
  */
 export const applyThemeVars = (theme?: string): React.CSSProperties => {
-  const palette = THEMES[(theme ?? "default") as ThemeName] ?? THEMES.default;
+  const name = (theme ?? "default") in THEMES ? (theme as ThemeName) : "default";
+  const palette = THEMES[name];
+  const light = isLightTheme(name);
   const vars: Record<string, string> = {};
   for (const key of Object.keys(palette) as ColorKey[]) {
     vars[`--c-${key}`] = palette[key];
   }
+  vars["--shadow-card"] = light ? "0 4px 14px rgba(40,32,20,0.12)" : "0 6px 18px rgba(0,0,0,0.34)";
+  vars["--shadow-lift"] = light ? "0 18px 44px rgba(40,32,20,0.18)" : "0 28px 70px rgba(0,0,0,0.5)";
+  vars["--dot"] = light ? "#B9AE9A" : "#36405a";
+  vars["--glow"] = light ? "0.3" : "1";
+  vars["--ondark-text"] = light ? DEFAULT_PALETTE.text : palette.text;
+  vars["--ondark-muted"] = light ? "#A9B3C2" : palette.muted;
   return vars as React.CSSProperties;
 };
+
+/** Theme-aware shadows (soft on paper, deep on the dark themes). */
+export const shadows = {
+  card: "var(--shadow-card, 0 6px 18px rgba(0,0,0,0.34))",
+  lift: "var(--shadow-lift, 0 28px 70px rgba(0,0,0,0.5))",
+} as const;
+
+/**
+ * Spread on a container whose surface stays dark in every theme (a terminal,
+ * the subtitle pill, a photo under a dark gradient): inside it `colors.text` /
+ * `colors.muted` resolve to light values even when the video uses `paper`.
+ */
+export const ON_DARK = {
+  "--c-text": "var(--ondark-text, #ECF1F8)",
+  "--c-muted": "var(--ondark-muted, #8A95A6)",
+} as React.CSSProperties;
 
 export const DIM_OPACITY = 0.32;
 
@@ -97,15 +131,16 @@ export const fonts = {
   mono: "'JetBrains Mono', 'SF Mono', Menlo, monospace",
 } as const;
 
-// Font sizes from syscall_style.py, scaled. Manim font_size is in points on an
-// 8-unit-tall frame; multiply by the unit→px factor / a tuned constant so text
-// matches the reference optical size at 1080p.
+// Type scale at 1080p, sized for video rather than slides: the output is often
+// watched on a phone, where the old slide-deck sizes (body 31 px, caption 25 px)
+// were barely legible. Fitted text (fitText) still shrinks below these when a
+// label is long, so they are ceilings, not fixed sizes.
 export const fontSize = {
-  h1: 52,
-  h2: 38,
-  body: 31,
-  caption: 25,
-  code: 28,
+  h1: 72,
+  h2: 48,
+  body: 40,
+  caption: 32,
+  code: 32,
 } as const;
 
 /**

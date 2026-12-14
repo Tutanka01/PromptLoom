@@ -93,6 +93,60 @@ ProductionMode = Literal["technical", "editorial", "cinematic"]
 CaptionMode = Literal["off", "keywords", "full"]
 AssetStrategy = Literal["diagrams", "hybrid", "motion_first"]
 
+# Art-direction palettes (the video's "appearance", Remotion only). Mirror of
+# THEMES in remotion/src/style/tokens.ts (parity enforced by
+# tests/test_remotion_engine.py). "default" reproduces the original
+# dark-academic look exactly; "paper" is the only light theme. See
+# docs/appearance.md.
+REMOTION_THEMES = (
+    "default",
+    "blueprint",
+    "forest",
+    "synthwave",
+    "carbon",
+    "plum",
+    "paper",
+)
+
+LIGHT_REMOTION_THEMES = frozenset({"paper"})
+
+RemotionArtDirection = Literal[
+    "default",
+    "blueprint",
+    "forest",
+    "synthwave",
+    "carbon",
+    "plum",
+    "paper",
+]
+
+# What a create request may ask for: "auto" leaves the choice to the LLM (no
+# palette is preferred), any theme name imposes it.
+ART_DIRECTION_AUTO = "auto"
+ArtDirectionChoice = Literal[
+    "auto",
+    "default",
+    "blueprint",
+    "forest",
+    "synthwave",
+    "carbon",
+    "plum",
+    "paper",
+]
+
+# A few colours per palette so a client (the Studio) can preview a theme
+# without knowing the renderer's tokens: background, card, text, then the four
+# accents (user, kernel, success, purple). Parity with tokens.ts is tested.
+REMOTION_THEME_SWATCHES: dict[str, dict[str, object]] = {
+    "default": {"bg": "#0D1017", "panel": "#151A24", "text": "#ECF1F8", "accents": ["#3A86FF", "#FFBE0B", "#06D6A0", "#9B5DE5"]},
+    "blueprint": {"bg": "#081020", "panel": "#11203F", "text": "#E9F3FF", "accents": ["#4CC9F0", "#FFD166", "#64DFDF", "#9D8DF1"]},
+    "forest": {"bg": "#08140F", "panel": "#102A20", "text": "#E8F6EE", "accents": ["#2DD4BF", "#FCD34D", "#34D399", "#A78BFA"]},
+    "synthwave": {"bg": "#120A1F", "panel": "#241541", "text": "#F3EAFF", "accents": ["#36E2EC", "#FFD300", "#2BF5A0", "#C77DFF"]},
+    "carbon": {"bg": "#0A0A0B", "panel": "#18181B", "text": "#F4F4F5", "accents": ["#60A5FA", "#F59E0B", "#22C55E", "#A78BFA"]},
+    "plum": {"bg": "#160C16", "panel": "#2A1530", "text": "#FBEFF6", "accents": ["#F072B6", "#FFC15E", "#5FD0A0", "#C18BE0"]},
+    "paper": {"bg": "#F6F1E7", "panel": "#FFFFFF", "text": "#1D2433", "accents": ["#1F5FD1", "#A86400", "#0B7F61", "#6D3FC4"]},
+}
+
 
 class ResearchOptions(BaseModel):
     """Per-job grounding policy.
@@ -130,6 +184,8 @@ class ProductionOptions(BaseModel):
     voice: str | None = Field(default=None, max_length=80)
     # Uploaded source document (POST /v1/documents) the video explains.
     document_id: str | None = Field(default=None, pattern=DOCUMENT_ID_PATTERN)
+    # Appearance (Remotion palette). "auto" = the LLM picks, without bias.
+    art_direction: ArtDirectionChoice = ART_DIRECTION_AUTO
     delivery_promise: Literal[
         "technical_explainer", "editorial_explainer", "motion_led_explainer"
     ] | None = None
@@ -137,11 +193,18 @@ class ProductionOptions(BaseModel):
     @model_validator(mode="after")
     def resolve_defaults(self) -> "ProductionOptions":
         advanced = self.mode in {"editorial", "cinematic"}
-        # Document figures only exist as a Remotion component (FigureScene).
-        if self.render_engine is None and (advanced or self.document_id):
+        themed = self.art_direction != ART_DIRECTION_AUTO
+        # Document figures only exist as a Remotion component (FigureScene), and
+        # palettes only exist in the Remotion renderer.
+        if self.render_engine is None and (advanced or self.document_id or themed):
             self.render_engine = "remotion"
         if self.mode == "cinematic" and self.render_engine == "manim":
             raise ValueError("cinematic production mode requires render_engine='remotion'")
+        if themed and self.render_engine == "manim":
+            raise ValueError(
+                "art_direction requires render_engine='remotion' (Manim has a single built-in look); "
+                "use art_direction='auto' with Manim"
+            )
         if self.research.enabled is None:
             # An uploaded document is the grounding; web research on top of it
             # stays opt-in (research.enabled=true).
@@ -196,6 +259,10 @@ class VideoCreateRequest(BaseModel):
     # Source document to explain, from POST /v1/documents. Its sections ground
     # the script (sources doc_NN) and its figures become FigureScene media.
     document_id: str | None = Field(default=None, pattern=DOCUMENT_ID_PATTERN)
+    # Appearance: "auto" (default) lets the LLM choose the palette freely for
+    # the subject; a palette name (GET /v1/capabilities -> art_directions)
+    # imposes it on every video of the request. Remotion only.
+    art_direction: ArtDirectionChoice = ART_DIRECTION_AUTO
     callback_url: str | None = None
 
     @field_validator("voice")
@@ -253,6 +320,7 @@ class VideoCreateRequest(BaseModel):
             captions=self.captions,
             voice=self.voice,
             document_id=self.document_id,
+            art_direction=self.art_direction,
         )
 
 
@@ -296,6 +364,9 @@ class VideoStatusResponse(BaseModel):
     quality_profile: str | None = None
     render_engine: str | None = None
     production_mode: str | None = None
+    # Requested appearance ("auto" or a palette). The palette actually used is
+    # in the report (report.appearance.effective).
+    art_direction: str | None = None
     progress: int
     current_step: str | None = None
     error_message: str | None = None
@@ -419,6 +490,22 @@ class CapabilityDefaults(BaseModel):
     caption_mode: str
     quality_profile: str
     render_engine: str
+    art_direction: str = ART_DIRECTION_AUTO
+
+
+class ArtDirectionSwatch(BaseModel):
+    bg: str
+    panel: str
+    text: str
+    accents: list[str]
+
+
+class ArtDirectionInfo(BaseModel):
+    """One selectable appearance (Remotion palette) for previews in clients."""
+
+    id: str
+    light: bool
+    swatch: ArtDirectionSwatch
 
 
 class CapabilitiesResponse(BaseModel):
@@ -434,6 +521,8 @@ class CapabilitiesResponse(BaseModel):
     # (chatterbox exposes none; an empty MOSS voice bank exposes none).
     voice_selection_by_profile: dict[str, bool]
     render_engines: list[str]
+    # Palettes a request may impose with `art_direction` (besides "auto").
+    art_directions: list[ArtDirectionInfo] = Field(default_factory=list)
     features: CapabilityFeatures
     limits: CapabilityLimits
     defaults: CapabilityDefaults
@@ -673,29 +762,6 @@ RemotionComponent = Literal[
 
 
 RemotionTransition = Literal["auto", "fade", "rise", "slide-left", "scale", "slide-right", "wipe"]
-
-
-# Art-direction palettes the LLM may pick from to suit a video's subject/tone.
-# Mirror of THEMES in remotion/src/style/tokens.ts (parity enforced by
-# tests/test_remotion_themes_parity.py). "default" reproduces the original
-# dark-academic look exactly, so an un-themed render never regresses.
-REMOTION_THEMES = (
-    "default",
-    "blueprint",
-    "forest",
-    "synthwave",
-    "carbon",
-    "plum",
-)
-
-RemotionArtDirection = Literal[
-    "default",
-    "blueprint",
-    "forest",
-    "synthwave",
-    "carbon",
-    "plum",
-]
 
 
 class RemotionBeat(BaseModel):

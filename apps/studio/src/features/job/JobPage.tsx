@@ -13,6 +13,7 @@ import { VideoPlayer } from "./VideoPlayer";
 import { ReportTab } from "./ReportTab";
 import { ArtifactsTab } from "./ArtifactsTab";
 import { cn } from "../../lib/cn";
+import { appearanceLabel } from "../../lib/appearance";
 
 type Tab = "overview" | "report" | "artifacts";
 
@@ -77,6 +78,7 @@ export function JobPage() {
             {job.language && <Chip>{languageName(job.language)}</Chip>}
             {job.production_mode && <Chip>{job.production_mode}</Chip>}
             {job.render_engine && <Chip>{job.render_engine}</Chip>}
+            {job.art_direction && job.art_direction !== "auto" && <Chip>{appearanceLabel(job.art_direction)}</Chip>}
             {job.quality_profile && <Chip>{job.quality_profile}</Chip>}
             {job.batch_id && (
               <Link to={`/batches/${job.batch_id}`}>
@@ -245,6 +247,10 @@ function OverviewTab({ job }: { job: ReturnType<typeof useVideo>["data"] }) {
     { label: "Langue", value: languageName(job.language) },
     { label: "Mode", value: job.production_mode ?? "—" },
     { label: "Moteur", value: job.render_engine ?? "—" },
+    {
+      label: "Apparence",
+      value: !job.art_direction ? "—" : job.art_direction === "auto" ? "Auto (choix du modèle, voir le rapport)" : appearanceLabel(job.art_direction),
+    },
     { label: "Qualité", value: job.quality_profile ?? "—" },
     { label: "Batch", value: job.batch_id ? shortId(job.batch_id) : "—" },
   ];

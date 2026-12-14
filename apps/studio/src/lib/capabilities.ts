@@ -7,6 +7,7 @@
 // grey out what the deployment lacks.
 
 import type {
+  ArtDirectionInfo,
   CapabilitiesResponse,
   CaptionMode,
   ProductionMode,
@@ -34,6 +35,9 @@ export interface EffectiveCaps {
   languages: LanguageOption[];
   languagesByProfile: Record<string, string[]>;
   renderEngines: RenderEngine[];
+  // Palettes a request may impose (besides "auto"). Empty when the API
+  // predates appearance selection: the form then hides the picker.
+  artDirections: ArtDirectionInfo[];
   research: { available: boolean; provider: string | null };
   stockAssets: { available: boolean; provider: string | null };
   visualReview: { available: boolean };
@@ -50,6 +54,7 @@ export interface EffectiveCaps {
     captionMode: CaptionMode;
     qualityProfile: QualityProfile;
     renderEngine: RenderEngine;
+    artDirection: string;
   };
 }
 
@@ -118,6 +123,8 @@ const FALLBACK_CAPS: EffectiveCaps = {
     QUALITY_PROFILES.map((profile) => [profile, FALLBACK_LANGUAGE_CODES]),
   ),
   renderEngines: ["manim", "remotion"],
+  // An API without /v1/capabilities does not know `art_direction` either.
+  artDirections: [],
   // Without capability data we cannot grey anything out: stay permissive and
   // let the server enforce.
   research: { available: true, provider: null },
@@ -136,6 +143,7 @@ const FALLBACK_CAPS: EffectiveCaps = {
     captionMode: "off",
     qualityProfile: "standard",
     renderEngine: "manim",
+    artDirection: "auto",
   },
 };
 
@@ -152,6 +160,7 @@ export function normalizeCaps(data: CapabilitiesResponse | undefined): Effective
     ),
     languagesByProfile: data.languages_by_profile,
     renderEngines: data.render_engines,
+    artDirections: data.art_directions ?? [],
     research: data.features.research,
     stockAssets: data.features.stock_assets,
     visualReview: { available: data.features.visual_review.available },
@@ -168,6 +177,7 @@ export function normalizeCaps(data: CapabilitiesResponse | undefined): Effective
       captionMode: data.defaults.caption_mode,
       qualityProfile: data.defaults.quality_profile,
       renderEngine: data.defaults.render_engine,
+      artDirection: data.defaults.art_direction ?? "auto",
     },
   };
 }

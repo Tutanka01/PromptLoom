@@ -4,7 +4,7 @@ import { z } from "zod";
 import { AmbientBackground } from "./catalog/AmbientBackground";
 import { SubtitleTrack } from "./catalog/NarrationCaptions";
 import { SCENE_COMPONENTS } from "./registry";
-import { applyThemeVars, colors } from "./style/tokens";
+import { applyThemeVars, colors, isLightTheme } from "./style/tokens";
 
 /**
  * Data-driven main composition. Reads the per-job `video.json` (here passed as
@@ -87,8 +87,11 @@ const SceneFrame: React.FC<{
       ? (transition as TransitionName)
       : TRANSITIONS[index % TRANSITIONS.length];
 
-  const inFrames = Math.max(1, Math.min(0.08 * dur, 0.7 * fps));
-  const outFrames = Math.max(1, Math.min(0.07 * dur, 0.8 * fps));
+  // Short hand-offs: a long fade on every scene reads as "next slide" and
+  // leaves the frame half-empty for over a second at each boundary. The voice
+  // pause at the end of a scene (tail padding) is held on the complete visual.
+  const inFrames = Math.max(1, Math.min(0.06 * dur, 0.4 * fps));
+  const outFrames = Math.max(1, Math.min(0.05 * dur, 0.3 * fps));
   const enter = smooth(
     interpolate(frame, [0, inFrames], [0, 1], { extrapolateLeft: "clamp", extrapolateRight: "clamp" }),
   );
@@ -120,7 +123,7 @@ const SceneFrame: React.FC<{
 /** A cut-cover overlay that never changes timeline length. It is deliberately
  * rendered as a top-level Sequence around a scene boundary instead of a
  * TransitionSeries overlap, preserving the audio-derived scene starts. */
-const CutOverlay: React.FC<{dur: number; index: number; profile: "editorial" | "cinematic"}> = ({dur, index, profile}) => {
+const CutOverlay: React.FC<{dur: number; index: number; profile: "editorial" | "cinematic"; light?: boolean}> = ({dur, index, profile, light = false}) => {
   const frame = useCurrentFrame();
   const x = frame / Math.max(1, dur - 1);
   const peak = interpolate(x, [0, 0.36, 0.5, 0.64, 1], [0, 0.08, profile === "cinematic" ? 0.52 : 0.28, 0.08, 0], {
@@ -128,9 +131,15 @@ const CutOverlay: React.FC<{dur: number; index: number; profile: "editorial" | "
     extrapolateRight: "clamp",
   });
   const style = index % 2;
-  const background = style === 0
-    ? "radial-gradient(ellipse at 72% 48%, rgba(255,190,11,.82), rgba(251,86,7,.34) 22%, transparent 58%)"
-    : "linear-gradient(105deg, transparent 25%, rgba(58,134,255,.34) 45%, rgba(236,241,248,.58) 51%, rgba(155,93,229,.24) 58%, transparent 76%)";
+  // A `screen` light leak washes a light theme out to white; on paper the
+  // sweep is an ink shadow blended with `multiply` instead.
+  const background = light
+    ? style === 0
+      ? "radial-gradient(ellipse at 72% 48%, rgba(168,100,0,.34), rgba(194,62,20,.14) 22%, transparent 58%)"
+      : "linear-gradient(105deg, transparent 25%, rgba(31,95,209,.18) 45%, rgba(29,36,51,.14) 51%, rgba(109,63,196,.12) 58%, transparent 76%)"
+    : style === 0
+      ? "radial-gradient(ellipse at 72% 48%, rgba(255,190,11,.82), rgba(251,86,7,.34) 22%, transparent 58%)"
+      : "linear-gradient(105deg, transparent 25%, rgba(58,134,255,.34) 45%, rgba(236,241,248,.58) 51%, rgba(155,93,229,.24) 58%, transparent 76%)";
   const shift = interpolate(x, [0, 1], style === 0 ? [-90, 90] : [-320, 320]);
   return (
     <AbsoluteFill
@@ -139,7 +148,7 @@ const CutOverlay: React.FC<{dur: number; index: number; profile: "editorial" | "
         background,
         transform: `translateX(${shift}px) scale(${1 + peak * 0.04})`,
         filter: "blur(10px)",
-        mixBlendMode: "screen",
+        mixBlendMode: light ? "multiply" : "screen",
         pointerEvents: "none",
       }}
     />
@@ -196,7 +205,7 @@ export const MainComposition: React.FC<MainCompositionProps> = ({
               durationInFrames={overlayFrames}
               name={`Cut overlay ${index + 1}`}
             >
-              <CutOverlay dur={overlayFrames} index={index} profile={transitionProfile} />
+              <CutOverlay dur={overlayFrames} index={index} profile={transitionProfile} light={isLightTheme(theme)} />
             </Sequence>
           ))
         : null}

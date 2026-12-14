@@ -10,9 +10,9 @@ import { FlowToken } from "../../catalog/FlowToken";
 import { BarChart, type Bar, type BarSeries } from "../../catalog/BarChart";
 import { Counter } from "../../catalog/Counter";
 import { Icon } from "../../catalog/Icon";
-import { Arrow, Caption, Card, FitText, Terminal, TitleBar, Zone } from "../../components/primitives";
-import { fitText, fitTogether } from "../../style/fit";
-import { alpha, colors, fonts, HEIGHT, mu, mx, my, PX_PER_UNIT, WIDTH } from "../../style/tokens";
+import { Arrow, Caption, Card, FitText, Terminal, TITLE_STAGE_TOP, TitleBar, Zone } from "../../components/primitives";
+import { fitText, fitTogether, measureText } from "../../style/fit";
+import { alpha, colors, fonts, fontSize, HEIGHT, mu, mx, my, ON_DARK, PX_PER_UNIT, shadows, WIDTH } from "../../style/tokens";
 import { appear, beat, cueOr, dimAt, lastCue } from "../../style/anim";
 
 /**
@@ -35,34 +35,52 @@ type Base = { dur: number; accent?: string; title?: string; caption?: string; cu
 
 const useP = (dur: number) => {
   const frame = useCurrentFrame();
-  return { frame, p: frame / dur };
+  const { fps } = useVideoConfig();
+  // Animation windows are written as fractions of the scene (p units), which
+  // made a 0.1 fade last 6-7 s in a one-minute scene: the item sat nearly
+  // invisible and the frame read as empty. `w(frac, maxSeconds)` keeps the
+  // fraction for short scenes and caps it in seconds for long ones.
+  const w = (frac: number, maxSeconds = 0.7): number => Math.min(frac, (maxSeconds * fps) / Math.max(1, dur));
+  return { frame, p: frame / dur, w };
 };
 
 // The vertical band free for a scene's content, in px: below the title bar and
 // above the caption line (or the bottom margin when the scene has no caption).
 // Content laid out inside it can never collide with either.
-const STAGE_TOP = 175;
-const stageBottom = (caption?: string): number => (caption ? 900 : 990);
+const STAGE_TOP = TITLE_STAGE_TOP;
+const stageBottom = (caption?: string): number => (caption ? 912 : 1000);
+// The same band in Manim units (y-up), for scenes placed with mx/my.
+const stageTopU = (): number => (HEIGHT / 2 - STAGE_TOP) / PX_PER_UNIT;
+const stageBottomU = (caption?: string): number => (HEIGHT / 2 - stageBottom(caption)) / PX_PER_UNIT;
 // The scene-to-scene envelope (fade/slide/wipe in and out) is owned by the
 // composition's SceneFrame — scenes only animate their own content.
 
-const Shell: React.FC<Base & { children: React.ReactNode; accentDefault?: string }> = ({
+/**
+ * Common frame of a palette scene: background, title, caption.
+ *
+ * `reveal0` is the scene progress at which the scene's FIRST visual appears
+ * (usually its first narration cue). Until then the title holds the frame as a
+ * large centred card and glides to its compact place as the visual arrives, so
+ * a scene never opens on an empty stage while the narrator introduces it.
+ */
+const Shell: React.FC<Base & { children: React.ReactNode; accentDefault?: string; reveal0?: number }> = ({
   dur,
   accent,
   title,
   caption,
   children,
   accentDefault = colors.user,
+  reveal0 = 0,
 }) => {
-  const { p } = useP(dur);
+  const { p, w } = useP(dur);
   const ac = accent ?? accentDefault;
   return (
     <AbsoluteFill>
       <AmbientBackground accent={ac} />
-      {title ? <TitleBar label={title} opacity={appear(p, 0, 0.08)} /> : null}
+      {title ? <TitleBar label={title} accent={ac} opacity={appear(p, 0, Math.min(0.04, 12 / dur))} heroUntil={Math.round(Math.max(0, reveal0) * dur)} /> : null}
       {children}
       {caption ? (
-        <Caption x={0} y={-3.05} label={caption} color={colors.muted} size={28} opacity={appear(p, 0.55, 0.68)} width={13} />
+        <Caption x={0} y={-3.1} label={caption} color={colors.muted} size={fontSize.caption + 2} opacity={appear(p, 0.55, 0.55 + w(0.13))} width={14} />
       ) : null}
     </AbsoluteFill>
   );
@@ -70,15 +88,15 @@ const Shell: React.FC<Base & { children: React.ReactNode; accentDefault?: string
 
 /** Big title + subtitle. Use to open a video or a section. */
 export const TitleScene: React.FC<Base & { subtitle?: string }> = ({ dur, accent, title = "", subtitle }) => {
-  const { frame, p } = useP(dur);
+  const { frame, p, w } = useP(dur);
   return (
     <AbsoluteFill style={{ alignItems: "center", justifyContent: "center" }}>
       <AmbientBackground accent={accent ?? colors.purple} />
       <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 30 }}>
         <TextReveal text={title} fontSize={84} color={colors.text} staggerDelay={4} />
         {subtitle ? (
-          <div style={{ opacity: appear(p, 0.25, 0.4) }}>
-            <BlurReveal text={subtitle} fontSize={40} color={colors.muted} delay={Math.round(0.25 * dur)} />
+          <div style={{ opacity: appear(p, w(0.25, 2.5), w(0.25, 2.5) + w(0.15)) }}>
+            <BlurReveal text={subtitle} fontSize={40} color={colors.muted} delay={Math.round(w(0.25, 2.5) * dur)} />
           </div>
         ) : null}
       </div>
@@ -87,65 +105,157 @@ export const TitleScene: React.FC<Base & { subtitle?: string }> = ({ dur, accent
   );
 };
 
-/** Title + staggered bullet points. Use for definitions, properties, steps. */
+/** Title + staggered bullet points. Use for definitions, properties, steps.
+ *
+ * With icons (at least half the bullets), the layout is asymmetric: the list
+ * on one side, and on the other a large "focus" medallion showing the icon of
+ * the bullet being spoken, with a step counter — the frame is used in full and
+ * the eye always has one big shape to follow. Without icons, a single centred
+ * column. Both mirror in RTL (flex rows follow the inherited direction). */
 export const BulletScene: React.FC<Base & { bullets: string[]; icons?: (string | null)[] }> = ({ dur, accent, title, caption, cues, bullets, icons }) => {
-  const { p } = useP(dur);
+  const { p, w } = useP(dur);
   const ac = accent ?? colors.user;
   const items = bullets.slice(0, 6);
-  // One size for the whole list: the largest at which every bullet fits on
-  // two lines. The block is centred in the stage (text stays left-aligned).
-  const textW = 1440;
-  const size = fitTogether(items, { width: textW, maxLines: 2, max: 38, min: 28, weight: 500 }).fontSize;
+  const starts = items.map((_, i) => cueOr(cues, i, 0.12 + i * 0.12));
+  const withIcon = items.filter((_, i) => icons?.[i]).length;
+  const split = withIcon > 0 && withIcon * 2 >= items.length;
+  // One size for the whole list: the largest at which every bullet fits.
+  const textW = split ? 1000 : 1480;
+  const fit = fitTogether(items, { width: textW, maxLines: split ? 3 : 2, max: split ? 50 : 54, min: 34, weight: 500 });
+  const size = fit.fontSize;
   const lineH = size * 1.25;
+  const markSize = Math.round(size * 0.9);
   const bottom = stageBottom(caption);
-  return (
-    <Shell dur={dur} accent={ac} title={title} caption={caption}>
-      <div style={{ position: "absolute", left: 0, width: WIDTH, top: STAGE_TOP, height: bottom - STAGE_TOP, display: "flex", alignItems: "center", justifyContent: "center" }}>
-        <div style={{ display: "flex", flexDirection: "column", gap: 34, maxWidth: textW + 60 }}>
-          {items.map((b, i, arr) => {
-            const start = cueOr(cues, i, 0.12 + i * 0.12);
-            const enter = appear(p, start, start + 0.1);
-            // Focus the bullet currently being spoken: once the NEXT bullet
-            // appears, gently dim this one so attention follows the narration
-            // while the whole list stays readable. The last bullet stays bright.
-            const isLast = i === arr.length - 1;
-            const focus = isLast ? 1 : dimAt(p, cueOr(cues, i + 1, start + 0.12), 0.6);
-            const icon = icons?.[i];
-            return (
-              <div key={i} style={{ display: "flex", alignItems: "flex-start", gap: 22, opacity: enter * focus, transform: `translateX(${interpolate(enter, [0, 1], [-30, 0])}px)` }}>
-                {icon ? (
-                  <div style={{ marginTop: (lineH - 34) / 2, flexShrink: 0, display: "flex" }}>
-                    <Icon name={icon} size={34} color={ac} />
-                  </div>
-                ) : (
-                  <div style={{ width: 16, height: 16, marginTop: (lineH - 16) / 2, borderRadius: 4, background: ac, flexShrink: 0, transform: "rotate(45deg)" }} />
-                )}
-                <span style={{ color: colors.text, fontFamily: fonts.sans, fontSize: size, lineHeight: 1.25, fontWeight: 500, textWrap: "pretty" }}>{b}</span>
+  // The bullet currently being spoken (the last one whose cue has passed).
+  let active = 0;
+  starts.forEach((s, i) => {
+    if (p >= s) active = i;
+  });
+  const list = (
+    <div style={{ display: "flex", flexDirection: "column", gap: split ? 38 : 42, ...(split ? { width: textW + markSize + 26 } : { maxWidth: textW + markSize + 26 }), flexShrink: 0 }}>
+      {items.map((b, i, arr) => {
+        const start = starts[i];
+        const enter = appear(p, start, start + w(0.1));
+        // Focus the bullet currently being spoken: once the NEXT bullet
+        // appears, gently dim this one so attention follows the narration
+        // while the whole list stays readable. The last bullet stays bright.
+        const isLast = i === arr.length - 1;
+        const focus = isLast ? 1 : dimAt(p, cueOr(cues, i + 1, start + 0.12), 0.55);
+        const icon = icons?.[i];
+        return (
+          <div key={i} style={{ display: "flex", alignItems: "flex-start", gap: 26, opacity: enter * focus, transform: `translateX(${interpolate(enter, [0, 1], [-34, 0])}px)` }}>
+            {icon ? (
+              <div style={{ marginTop: (lineH - markSize) / 2, flexShrink: 0, display: "flex" }}>
+                <Icon name={icon} size={markSize} color={ac} />
               </div>
-            );
-          })}
-        </div>
+            ) : (
+              <div style={{ width: 18, height: 18, marginTop: (lineH - 18) / 2, marginInline: (markSize - 18) / 2, borderRadius: 4, background: ac, flexShrink: 0, transform: "rotate(45deg)" }} />
+            )}
+            <span style={{ color: colors.text, fontFamily: fonts.sans, fontSize: size, lineHeight: 1.25, fontWeight: 500, textWrap: "pretty" }}>{b}</span>
+          </div>
+        );
+      })}
+    </div>
+  );
+  const medallion = 400;
+  const panel = split ? (
+    <div style={{ width: 520, display: "flex", flexDirection: "column", alignItems: "center", gap: 34, opacity: appear(p, starts[0], starts[0] + w(0.1)) }}>
+      <div
+        style={{
+          position: "relative",
+          width: medallion,
+          height: medallion,
+          borderRadius: "50%",
+          background: `radial-gradient(circle at 50% 40%, ${alpha(ac, 0.2)}, ${alpha(ac, 0.05)} 70%)`,
+          border: `3px solid ${alpha(ac, 0.55)}`,
+          boxShadow: shadows.card,
+        }}
+      >
+        {items.map((_, i) => {
+          const icon = icons?.[i];
+          if (!icon) return null;
+          // Cross-fade between the icons of consecutive bullets.
+          const on = appear(p, starts[i], starts[i] + w(0.06)) * (i + 1 < items.length ? 1 - appear(p, starts[i + 1], starts[i + 1] + w(0.06)) : 1);
+          if (on <= 0.001) return null;
+          return (
+            <div key={i} style={{ position: "absolute", inset: 0, display: "flex", alignItems: "center", justifyContent: "center", opacity: on, transform: `scale(${0.86 + 0.14 * on})` }}>
+              <Icon name={icon} size={medallion * 0.46} color={ac} />
+            </div>
+          );
+        })}
+      </div>
+      <div style={{ display: "flex", gap: 14, alignItems: "center" }}>
+        {items.map((_, i) => (
+          <div key={i} style={{ width: i === active ? 44 : 14, height: 14, borderRadius: 7, background: i <= active ? ac : colors.edge, opacity: i === active ? 1 : 0.7 }} />
+        ))}
+      </div>
+    </div>
+  ) : null;
+  return (
+    <Shell dur={dur} accent={ac} title={title} caption={caption} reveal0={starts[0]}>
+      <div style={{ position: "absolute", left: 0, width: WIDTH, top: STAGE_TOP, height: bottom - STAGE_TOP, display: "flex", alignItems: "center", justifyContent: "center", gap: split ? 110 : 0 }}>
+        {list}
+        {panel}
       </div>
     </Shell>
   );
 };
 
+/** Rough printed width of a TeX string, in ems: commands count as one glyph,
+ * grouping/sub-superscript syntax as nothing. KaTeX output can't be measured
+ * before it is laid out, so formula sizes are bounded from this estimate. */
+const texWidthEm = (tex: string): number => {
+  const glyphs = tex
+    .replace(/\\(left|right|big|Big|bigg|Bigg)\b/g, "")
+    .replace(/\\(frac|dfrac|tfrac)\b/g, "")
+    .replace(/\\[a-zA-Z]+/g, "x")
+    .replace(/[{}^_\\$&]/g, "")
+    .replace(/\s+/g, "").length;
+  // Fractions stack their parts: count the wider half only, roughly.
+  const fracs = (tex.match(/\\(d|t)?frac/g) ?? []).length;
+  return Math.max(4, glyphs * 0.62 - fracs * 1.2);
+};
+
+/** Largest formula size <= `max` that keeps the TeX within `width` px. */
+const texFontSize = (tex: string, max: number, width: number, min = 34): number =>
+  Math.max(min, Math.min(max, Math.floor(width / texWidthEm(tex))));
+
+/** Rough rendered height of display TeX, in ems: fractions and big operators
+ * with limits stack above and below the baseline. */
+const texHeightEm = (tex: string): number =>
+  1.3 +
+  (/\\(d|t)?frac/.test(tex) ? 1.3 : 0) +
+  (/\\(sum|prod|int|oint|bigcup|bigcap|lim|max|min|sup|inf)\b\s*[_^]/.test(tex) ? 1.0 : 0) +
+  (/[_^]/.test(tex) ? 0.2 : 0);
+
 /** Title + up to 3 LaTeX formulas stepping in. Use for math/derivations. */
 export const FormulaScene: React.FC<Base & { formulas: string[] }> = ({ dur, accent, title, caption, cues, formulas }) => {
-  const { p } = useP(dur);
+  const { p, w } = useP(dur);
+  const list = formulas.slice(0, 3);
+  const bottom = stageBottom(caption);
+  const starts = list.map((_, i) => cueOr(cues, i, 0.12 + i * 0.2));
+  // Room per line shrinks with the number of lines (display math is tall), and
+  // the whole stack must fit the stage height.
+  const gap = 56;
+  const stackEm = list.reduce((sum, tex) => sum + texHeightEm(tex), 0) || 1;
+  const byHeight = Math.floor((bottom - STAGE_TOP - 40 - gap * Math.max(0, list.length - 1)) / stackEm);
+  const lineMax = Math.min(list.length === 1 ? 96 : list.length === 2 ? 80 : 66, byHeight);
   return (
-    <Shell dur={dur} accent={accent ?? colors.kernel} title={title} caption={caption} accentDefault={colors.kernel}>
-      <div style={{ position: "absolute", left: 0, width: 1920, top: my(2.3), height: my(-2.5) - my(2.3), display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 40 }}>
-        {formulas.slice(0, 3).map((tex, i, arr) => {
-          const start = cueOr(cues, i, 0.12 + i * 0.2);
-          const enter = appear(p, start, start + 0.12);
+    <Shell dur={dur} accent={accent ?? colors.kernel} title={title} caption={caption} accentDefault={colors.kernel} reveal0={starts[0] ?? 0.12}>
+      {/* KaTeX puts a 1em margin above and below each display formula; the
+          stack's spacing is the explicit gap instead. */}
+      <style>{".pl-formula .katex-display{margin:0}"}</style>
+      <div className="pl-formula" style={{ position: "absolute", left: 0, width: WIDTH, top: STAGE_TOP, height: bottom - STAGE_TOP, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap }}>
+        {list.map((tex, i, arr) => {
+          const start = starts[i];
+          const enter = appear(p, start, start + w(0.12));
           // Dim each derivation step once the next one appears; the final line
           // (the result) stays bright — classic focus/dim for a derivation.
           const isLast = i === arr.length - 1;
           const focus = isLast ? 1 : dimAt(p, cueOr(cues, i + 1, 0.12 + (i + 1) * 0.2), 0.5);
           return (
-            <div key={i} style={{ opacity: enter * focus }}>
-              <MathFormula tex={tex} fontSize={i === 0 ? 54 : 44} color={isLast ? (accent ?? colors.kernel) : colors.text} delay={Math.round(start * dur)} />
+            <div key={i} style={{ opacity: enter * focus, maxWidth: WIDTH - 160 }}>
+              <MathFormula tex={tex} fontSize={texFontSize(tex, lineMax, WIDTH - 200, Math.min(34, lineMax))} color={isLast ? (accent ?? colors.kernel) : colors.text} delay={Math.round(start * dur)} />
             </div>
           );
         })}
@@ -157,10 +267,19 @@ export const FormulaScene: React.FC<Base & { formulas: string[] }> = ({ dur, acc
 /** Title + syntax-highlighted code revealed line by line. Use for CS/algorithms. */
 export const CodeScene: React.FC<Base & { code: string; lang?: string; codeTitle?: string }> = ({ dur, accent, title, caption, cues, code, lang = "python", codeTitle }) => {
   const startP = cueOr(cues, 0, 0.12);
+  const bottom = stageBottom(caption);
+  // Code never wraps (whitespace: pre): size it so the longest line fits the
+  // frame width and every line fits the stage height.
+  const lines = code.replace(/\n+$/, "").split("\n");
+  const longest = lines.reduce((a, b) => (b.length > a.length ? b : a), "");
+  const perChar = measureText("M", 100, 400, fonts.mono) / 100 || 0.6;
+  const byWidth = (WIDTH - 260) / Math.max(1, longest.replace(/\t/g, "    ").length * perChar);
+  const byHeight = (bottom - STAGE_TOP - 120) / Math.max(1, lines.length * 1.55);
+  const size = Math.floor(Math.max(20, Math.min(40, byWidth, byHeight)));
   return (
-    <Shell dur={dur} accent={accent ?? colors.purple} title={title} caption={caption} accentDefault={colors.purple}>
-      <div style={{ position: "absolute", left: 0, width: 1920, top: my(1.4), display: "flex", justifyContent: "center" }}>
-        <CodeBlock code={code} lang={lang} title={codeTitle} startAt={Math.round(startP * dur)} lineReveal={Math.max(4, Math.round(0.05 * dur))} fontSize={30} accent={accent ?? colors.purple} />
+    <Shell dur={dur} accent={accent ?? colors.purple} title={title} caption={caption} accentDefault={colors.purple} reveal0={startP}>
+      <div style={{ position: "absolute", left: 0, width: WIDTH, top: STAGE_TOP, height: bottom - STAGE_TOP, display: "flex", alignItems: "center", justifyContent: "center" }}>
+        <CodeBlock code={code} lang={lang} title={codeTitle} startAt={Math.round(startP * dur)} lineReveal={Math.max(4, Math.round(0.05 * dur))} fontSize={size} accent={accent ?? colors.purple} />
       </div>
     </Shell>
   );
@@ -184,8 +303,13 @@ export const PlotScene: React.FC<
     color?: string;
   }
 > = ({ dur, accent, title, caption, cues, points, curves, markers, xRange, yRange, xLabel, yLabel, sweep = false, area = false, color }) => {
-  const { p } = useP(dur);
+  const { p, w } = useP(dur);
   const clamp = { extrapolateLeft: "clamp" as const, extrapolateRight: "clamp" as const };
+  // The plot fills the stage (was a 1000x580 box in the middle of the frame).
+  const bottom = stageBottom(caption);
+  const plotH = Math.min(720, bottom - STAGE_TOP - 30);
+  const plotW = Math.min(1500, Math.round(plotH * 2.05));
+  const plotStage: React.CSSProperties = { position: "absolute", left: 0, width: WIDTH, top: STAGE_TOP, height: bottom - STAGE_TOP, display: "flex", alignItems: "center", justifyContent: "center" };
 
   if (curves && curves.length > 0) {
     // cues[i] = curve i drawn while spoken; next cue = markers revealed.
@@ -195,19 +319,19 @@ export const PlotScene: React.FC<
       label: c.label,
       color: c.color,
       dash: c.dash,
-      drawProgress: interpolate(p, [starts[i], starts[i] + 0.28], [0, 1], clamp),
+      drawProgress: interpolate(p, [starts[i], starts[i] + w(0.28, 4)], [0, 1], clamp),
     }));
     const lastStart = starts[starts.length - 1];
     const cMark = Math.max(lastStart + 0.2, cueOr(cues, curves.length, 0.62));
     const marks = (markers ?? []).map((m, i) => ({
       ...m,
       guides: m.guides ?? true,
-      progress: appear(p, cMark + i * 0.06, cMark + i * 0.06 + 0.1),
+      progress: appear(p, cMark + i * 0.06, cMark + i * 0.06 + w(0.1)),
     }));
     return (
-      <Shell dur={dur} accent={accent ?? colors.success} title={title} caption={caption} accentDefault={colors.success}>
-        <div style={{ position: "absolute", left: 0, width: 1920, top: my(1.7), display: "flex", justifyContent: "center" }}>
-          <Plot series={series} markers={marks} xRange={xRange} yRange={yRange} width={1000} height={580} xLabel={xLabel ?? "x"} yLabel={yLabel ?? "y"} />
+      <Shell dur={dur} accent={accent ?? colors.success} title={title} caption={caption} accentDefault={colors.success} reveal0={starts[0]}>
+        <div style={plotStage}>
+          <Plot series={series} markers={marks} xRange={xRange} yRange={yRange} width={plotW} height={plotH} xLabel={xLabel ?? "x"} yLabel={yLabel ?? "y"} />
         </div>
       </Shell>
     );
@@ -216,24 +340,24 @@ export const PlotScene: React.FC<
   // cues[0] = curve drawn while spoken; cues[1] = sweep/area while spoken.
   const c0 = cueOr(cues, 0, 0.12);
   const c1 = Math.max(c0 + 0.1, cueOr(cues, 1, 0.5));
-  const draw = interpolate(p, [c0, c0 + 0.33], [0, 1], clamp);
+  const draw = interpolate(p, [c0, c0 + w(0.33, 4)], [0, 1], clamp);
   const fn = fnFromPoints(points ?? []);
   const sweepX = sweep ? interpolate(p, [c1, Math.min(0.95, c1 + 0.4)], [xRange[0], xRange[1]], clamp) : null;
   const areaTo = area ? interpolate(p, [c1, Math.min(0.92, c1 + 0.35)], [xRange[0], xRange[1]], clamp) : null;
   const marks = (markers ?? []).map((m, i) => ({
     ...m,
     guides: m.guides ?? true,
-    progress: appear(p, c1 + i * 0.06, c1 + i * 0.06 + 0.1),
+    progress: appear(p, c1 + i * 0.06, c1 + i * 0.06 + w(0.1)),
   }));
   return (
-    <Shell dur={dur} accent={accent ?? colors.success} title={title} caption={caption} accentDefault={colors.success}>
-      <div style={{ position: "absolute", left: 0, width: 1920, top: my(1.7), display: "flex", justifyContent: "center" }}>
+    <Shell dur={dur} accent={accent ?? colors.success} title={title} caption={caption} accentDefault={colors.success} reveal0={c0}>
+      <div style={plotStage}>
         <Plot
           fn={fn}
           xRange={xRange}
           yRange={yRange}
-          width={1000}
-          height={580}
+          width={plotW}
+          height={plotH}
           color={color ?? colors.success}
           drawProgress={draw}
           tangentAt={sweepX}
@@ -266,23 +390,72 @@ export const DiagramScene: React.FC<
     edges: { from: string; to: string; color?: string; label?: string }[];
   }
 > = ({ dur, accent, title, caption, cues, nodes, edges }) => {
-  const { p } = useP(dur);
+  const { p, w } = useP(dur);
   const frame = useCurrentFrame();
   const { fps } = useVideoConfig();
+  const yTop = stageTopU();
+  const yBottom = stageBottomU(caption);
+  // Spread the layout to fill the stage. Models tend to cluster nodes in the
+  // middle of their -6..6 x -3..3 box, leaving most of the frame empty; the
+  // bounding box of the nodes is re-centred on the stage and stretched (each
+  // axis at most x1.7, never shrunk — clamping below keeps cards in frame).
+  const xs = nodes.map((n) => n.x);
+  const ys = nodes.map((n) => n.y);
+  const [x0, x1] = [Math.min(...xs), Math.max(...xs)];
+  const [y0, y1] = [Math.min(...ys), Math.max(...ys)];
+  const kx = x1 - x0 > 0.5 ? Math.max(1, Math.min(1.7, 11.2 / (x1 - x0))) : 1;
+  const ky = y1 - y0 > 0.5 ? Math.max(1, Math.min(1.7, (yTop - yBottom - 1.9) / (y1 - y0))) : 1;
+  const midY = (yTop + yBottom) / 2;
+  const placed = nodes.map((n) => ({
+    ...n,
+    // A hyphen is a line-break opportunity for the browser but not for
+    // fitText: "C-V2X" must not end a line as "C-".
+    label: n.label.replace(/(?<=[\p{L}\p{N}])-(?=[\p{L}\p{N}])/gu, "\u2011"),
+    x: (n.x - (x0 + x1) / 2) * kx,
+    y: midY + (n.y - (y0 + y1) / 2) * ky,
+  }));
+  // Neighbours on the same row need room for two readable cards (and for the
+  // label of an edge joining them): push crowded rows apart, keep each row
+  // centred where it was, and squeeze it back only if it would leave the frame.
+  const labelled = new Set(edges.filter((e) => (e.label ?? "").trim()).flatMap((e) => [`${e.from}|${e.to}`, `${e.to}|${e.from}`]));
+  const rows: (typeof placed)[] = [];
+  [...placed].sort((a, b) => a.y - b.y).forEach((n) => {
+    const row = rows.find((r) => Math.abs(r[0].y - n.y) < 1.2);
+    if (row) row.push(n);
+    else rows.push([n]);
+  });
+  for (const row of rows) {
+    if (row.length < 2) continue;
+    row.sort((a, b) => a.x - b.x);
+    const before = (row[0].x + row[row.length - 1].x) / 2;
+    for (let i = 1; i < row.length; i++) {
+      const need = labelled.has(`${row[i - 1].id}|${row[i].id}`) ? 3.9 : 3.0;
+      row[i].x = Math.max(row[i].x, row[i - 1].x + need);
+    }
+    const after = (row[0].x + row[row.length - 1].x) / 2;
+    row.forEach((n) => (n.x += before - after));
+    const span = row[row.length - 1].x - row[0].x;
+    const maxSpan = 12.2;
+    const mid = (row[0].x + row[row.length - 1].x) / 2;
+    const k = span > maxSpan ? maxSpan / span : 1;
+    const shift = Math.max(-6.1 - (mid - (span * k) / 2), Math.min(6.1 - (mid + (span * k) / 2), 0));
+    row.forEach((n) => (n.x = mid + (n.x - mid) * k + shift));
+  }
   // Each card is sized to its label, never wider than the gap to its nearest
   // neighbour on the same row, and kept between the title bar and the caption.
-  const yTop = (HEIGHT / 2 - STAGE_TOP) / PX_PER_UNIT;
-  const yBottom = (HEIGHT / 2 - stageBottom(caption)) / PX_PER_UNIT;
   const boxes: Record<string, NodeBox> = {};
-  nodes.forEach((n, i) => {
-    let room = 3.4;
-    for (const o of nodes) {
-      if (o !== n && Math.abs(o.y - n.y) < 1.3) room = Math.min(room, Math.abs(o.x - n.x) - 0.3);
+  placed.forEach((n, i) => {
+    let room = 4.4;
+    for (const o of placed) {
+      if (o === n || Math.abs(o.y - n.y) >= 1.5) continue;
+      // A labelled edge between the two keeps ~1.3 units free for its label.
+      const keep = labelled.has(`${n.id}|${o.id}`) ? 1.6 : 0.3;
+      room = Math.min(room, Math.abs(o.x - n.x) - keep);
     }
-    const maxW = Math.max(1.5, room);
-    const fit = fitText(n.label, { width: mu(maxW) - 34, maxLines: 3, max: 26, min: 17, lineHeight: 1.15 });
-    const w = Math.min(maxW, Math.max(1.8, (fit.width + 44) / PX_PER_UNIT));
-    const h = Math.max(1.0, ((n.icon ? 34 : 0) + fit.lines * fit.fontSize * 1.15 + 32) / PX_PER_UNIT);
+    const maxW = Math.max(1.7, room);
+    const fit = fitText(n.label, { width: mu(maxW) - 40, maxLines: 3, max: 38, min: 22, lineHeight: 1.15 });
+    const w = Math.min(maxW, Math.max(2.1, (fit.width + 52) / PX_PER_UNIT));
+    const h = Math.max(1.15, ((n.icon ? 46 : 0) + fit.lines * fit.fontSize * 1.15 + 40) / PX_PER_UNIT);
     boxes[n.id] = {
       x: Math.max(-6.9 + w / 2, Math.min(6.9 - w / 2, n.x)),
       y: Math.max(yBottom + h / 2, Math.min(yTop - h / 2, n.y)),
@@ -292,8 +465,9 @@ export const DiagramScene: React.FC<
       start: cueOr(cues, i, 0.12 + i * 0.08),
     };
   });
+  const firstNode = Math.min(...Object.values(boxes).map((b) => b.start));
   return (
-    <Shell dur={dur} accent={accent ?? colors.user} title={title} caption={caption}>
+    <Shell dur={dur} accent={accent ?? colors.user} title={title} caption={caption} reveal0={Number.isFinite(firstNode) ? firstNode : 0.12}>
       {edges.map((e, i) => {
         const a = boxes[e.from];
         const b = boxes[e.to];
@@ -306,15 +480,15 @@ export const DiagramScene: React.FC<
         if ((to[0] - from[0]) * dx + (to[1] - from[1]) * dy <= 0) return null;
         // An edge never draws toward a node that hasn't appeared yet (cues can
         // reorder node reveals relative to the default grid).
-        const start = Math.max(0.3 + i * 0.06, b.start + 0.04);
-        const prog = interpolate(p, [start, start + 0.1], [0, 1], { extrapolateLeft: "clamp", extrapolateRight: "clamp" });
+        const start = Math.max(a.start, b.start) + w(0.04, 0.3 + (i % 3) * 0.15);
+        const prog = interpolate(p, [start, start + w(0.1)], [0, 1], { extrapolateLeft: "clamp", extrapolateRight: "clamp" });
         const color = e.color ?? colors.muted;
         const label = (e.label ?? "").trim();
         const lengthPx = mu(Math.hypot(to[0] - from[0], to[1] - from[1]));
-        const labelFit = label ? fitText(label, { width: Math.max(150, Math.min(320, lengthPx * 0.9)), maxLines: 2, max: 21, min: 15 }) : null;
+        const labelFit = label ? fitText(label, { width: Math.max(180, Math.min(400, lengthPx * 0.9)), maxLines: 2, max: 28, min: 20 }) : null;
         return (
           <React.Fragment key={i}>
-            <Arrow from={from} to={to} color={color} width={3} progress={prog} />
+            <Arrow from={from} to={to} color={color} width={4} progress={prog} />
             {label && labelFit ? (
               <div
                 style={{
@@ -323,7 +497,7 @@ export const DiagramScene: React.FC<
                   top: my((from[1] + to[1]) / 2),
                   transform: "translate(-50%, -50%)",
                   width: labelFit.width + 4,
-                  padding: "4px 12px",
+                  padding: "6px 14px",
                   boxSizing: "content-box",
                   borderRadius: 10,
                   background: colors.bg,
@@ -335,7 +509,7 @@ export const DiagramScene: React.FC<
                   lineHeight: 1.15,
                   textAlign: "center",
                   textWrap: "balance",
-                  opacity: appear(p, start + 0.06, start + 0.12),
+                  opacity: appear(p, start + w(0.06), start + w(0.12, 1.4)),
                 }}
               >
                 {label}
@@ -344,16 +518,16 @@ export const DiagramScene: React.FC<
           </React.Fragment>
         );
       })}
-      {nodes.map((n) => {
+      {placed.map((n) => {
         const box = boxes[n.id];
         const s = spring({ frame: frame - Math.round(box.start * dur), fps, config: { damping: 14, stiffness: 120 } });
         const color = n.color ?? colors.user;
         return (
           <div key={n.id} style={{ transform: `scale(${s})`, transformOrigin: `${mx(box.x)}px ${my(box.y)}px` }}>
-            <Card x={box.x} y={box.y} w={box.w} h={box.h} accent={color} opacity={interpolate(p, [box.start, box.start + 0.08], [0, 1], { extrapolateLeft: "clamp", extrapolateRight: "clamp" })} fontPx={box.fontSize}>
+            <Card x={box.x} y={box.y} w={box.w} h={box.h} accent={color} opacity={interpolate(p, [box.start, box.start + w(0.08)], [0, 1], { extrapolateLeft: "clamp", extrapolateRight: "clamp" })} fontPx={box.fontSize}>
               <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 6 }}>
-                {n.icon ? <Icon name={n.icon} size={28} color={color} /> : null}
-                <div style={{ width: mu(box.w) - 34, fontSize: box.fontSize, lineHeight: 1.15, textWrap: "balance", overflowWrap: "anywhere" }}>{n.label}</div>
+                {n.icon ? <Icon name={n.icon} size={40} color={color} /> : null}
+                <div style={{ width: mu(box.w) - 40, fontSize: box.fontSize, lineHeight: 1.15, textWrap: "balance", overflowWrap: "anywhere" }}>{n.label}</div>
               </div>
             </Card>
           </div>
@@ -372,20 +546,20 @@ export const ComparisonScene: React.FC<
     right: { label: string; items: string[] };
   }
 > = ({ dur, accent, title, caption, cues, left, right }) => {
-  const { p } = useP(dur);
-  const colW = 770;
+  const { p, w } = useP(dur);
+  const colW = 820;
   const leftItems = (left.items ?? []).slice(0, 5);
   const rightItems = (right.items ?? []).slice(0, 5);
   // Both columns share one item size and one header size, so they read as a pair.
-  const itemSize = fitTogether([...leftItems, ...rightItems], { width: colW - 110, maxLines: 3, max: 31, min: 24, weight: 500 }).fontSize;
-  const headSize = fitTogether([left.label, right.label], { width: colW, maxLines: 1, max: 32, min: 24, weight: 700 }).fontSize;
+  const itemSize = fitTogether([...leftItems, ...rightItems], { width: colW - 124, maxLines: 3, max: 44, min: 30, weight: 500 }).fontSize;
+  const headSize = fitTogether([left.label, right.label], { width: colW, maxLines: 1, max: 46, min: 30, weight: 700 }).fontSize;
   const bottom = stageBottom(caption);
   // Cue order matches the blueprint contract: all left items, then all right
   // items. Each column's zone/header leads its first cued item slightly.
   const column = (side: { label: string }, items: string[], color: string, base: number, offset: number, col: 1 | 2) => {
     const firstCue = cues?.[offset];
     const zoneStart = firstCue != null ? Math.max(0.03, firstCue - 0.08) : base;
-    const zone = appear(p, zoneStart, zoneStart + 0.1);
+    const zone = appear(p, zoneStart, zoneStart + w(0.1));
     return (
       <>
         <div style={{ gridColumn: col, gridRow: 1, textAlign: "center", opacity: zone, color, fontFamily: fonts.sans, fontSize: headSize, fontWeight: 700, whiteSpace: "nowrap" }}>
@@ -399,8 +573,8 @@ export const ComparisonScene: React.FC<
             display: "flex",
             flexDirection: "column",
             justifyContent: "center",
-            gap: 26,
-            padding: "40px 44px",
+            gap: 30,
+            padding: "46px 50px",
             borderRadius: mu(0.16),
             border: `2px solid ${color}`,
             background: alpha(color, 0.07),
@@ -409,10 +583,10 @@ export const ComparisonScene: React.FC<
         >
           {items.map((it, i) => {
             const start = cueOr(cues, offset + i, base + 0.14 + i * 0.1);
-            const op = appear(p, start, start + 0.1);
+            const op = appear(p, start, start + w(0.1));
             return (
               <div key={i} style={{ display: "flex", alignItems: "flex-start", gap: 16, opacity: op, transform: `translateY(${(1 - op) * 10}px)` }}>
-                <div style={{ width: 12, height: 12, marginTop: (itemSize * 1.25 - 12) / 2, borderRadius: 3, background: color, flexShrink: 0, transform: "rotate(45deg)" }} />
+                <div style={{ width: 15, height: 15, marginTop: (itemSize * 1.25 - 15) / 2, borderRadius: 3, background: color, flexShrink: 0, transform: "rotate(45deg)" }} />
                 <span style={{ color: colors.text, fontFamily: fonts.sans, fontSize: itemSize, fontWeight: 500, lineHeight: 1.25, textWrap: "pretty" }}>{it}</span>
               </div>
             );
@@ -421,8 +595,9 @@ export const ComparisonScene: React.FC<
       </>
     );
   };
+  const firstZone = cues?.[0] != null ? Math.max(0.03, (cues[0] as number) - 0.08) : 0.1;
   return (
-    <Shell dur={dur} accent={accent ?? colors.user} title={title} caption={caption}>
+    <Shell dur={dur} accent={accent ?? colors.user} title={title} caption={caption} reveal0={firstZone}>
       <div
         style={{
           position: "absolute",
@@ -434,7 +609,7 @@ export const ComparisonScene: React.FC<
           gridTemplateColumns: `${colW}px ${colW}px`,
           gridTemplateRows: "auto auto",
           columnGap: 70,
-          rowGap: 22,
+          rowGap: 26,
           alignContent: "center",
         }}
       >
@@ -449,33 +624,36 @@ export const ComparisonScene: React.FC<
 export const LayeredSystemScene: React.FC<
   Base & { layers: { label: string; sub?: string; color?: string }[] }
 > = ({ dur, accent, title, caption, cues, layers }) => {
-  const { p } = useP(dur);
+  const { p, w } = useP(dur);
   const items = (layers ?? []).slice(0, 5);
   const n = Math.max(1, items.length);
-  const top = 1.9;
-  const bottom = -2.5;
-  const gap = 0.32;
-  const bandH = (top - bottom - gap * (n - 1)) / n;
-  const textW = mu(9.2) - 70;
+  const top = stageTopU() - 0.2;
+  const bottom = stageBottomU(caption) + 0.1;
+  const gap = 0.34;
+  const bandH = Math.min(1.9, (top - bottom - gap * (n - 1)) / n);
+  // Few layers: the stack is centred vertically instead of stretched thin.
+  const stackTop = (top + bottom) / 2 + (n * bandH + (n - 1) * gap) / 2;
+  const BAND_W = 12;
+  const textW = mu(BAND_W) - 90;
   return (
-    <Shell dur={dur} accent={accent ?? colors.user} title={title} caption={caption}>
+    <Shell dur={dur} accent={accent ?? colors.user} title={title} caption={caption} reveal0={cueOr(cues, 0, 0.12)}>
       {items.map((layer, i) => {
-        const cy = top - bandH / 2 - i * (bandH + gap);
+        const cy = stackTop - bandH / 2 - i * (bandH + gap);
         const start = cueOr(cues, i, 0.12 + i * 0.12);
-        const op = appear(p, start, start + 0.12);
+        const op = appear(p, start, start + w(0.12));
         const color = layer.color ?? LAYER_COLORS[i % LAYER_COLORS.length];
         // Label and sub share one line when they fit; otherwise the sub goes
         // under the label (bands are tall enough), both fitted to the band.
         const oneLine = layer.sub ? `${layer.label}   ${layer.sub}` : layer.label;
-        const inline = fitText(oneLine, { width: textW, maxLines: 1, max: 34, min: 26, weight: 700 }).fits;
+        const inline = fitText(oneLine, { width: textW, maxLines: 1, max: 46, min: 34, weight: 700 }).fits;
         return (
           <React.Fragment key={i}>
-            <Zone x={0} y={cy} w={9.2} h={bandH} color={color} fill={alpha(color, 0.09)} opacity={op} />
+            <Zone x={0} y={cy} w={BAND_W} h={bandH} color={color} fill={alpha(color, 0.09)} opacity={op} />
             <div
               style={{
                 position: "absolute",
-                left: mx(-4.6),
-                width: mu(9.2),
+                left: mx(-BAND_W / 2),
+                width: mu(BAND_W),
                 top: my(cy + bandH / 2),
                 height: mu(bandH),
                 display: "flex",
@@ -488,20 +666,20 @@ export const LayeredSystemScene: React.FC<
             >
               {inline ? (
                 <div style={{ display: "flex", alignItems: "baseline", gap: 16, whiteSpace: "nowrap" }}>
-                  <span style={{ color: colors.text, fontFamily: fonts.sans, fontSize: 34, fontWeight: 700 }}>{layer.label}</span>
-                  {layer.sub ? <span style={{ color: colors.muted, fontFamily: fonts.sans, fontSize: 24 }}>{layer.sub}</span> : null}
+                  <span style={{ color: colors.text, fontFamily: fonts.sans, fontSize: 46, fontWeight: 700 }}>{layer.label}</span>
+                  {layer.sub ? <span style={{ color: colors.muted, fontFamily: fonts.sans, fontSize: 32 }}>{layer.sub}</span> : null}
                 </div>
               ) : (
                 <>
-                  <FitText text={layer.label} width={textW} maxLines={1} max={32} min={22} weight={700} />
+                  <FitText text={layer.label} width={textW} maxLines={1} max={44} min={28} weight={700} />
                   {layer.sub ? (
-                    <FitText text={layer.sub} width={textW} maxLines={1} max={23} min={17} weight={400} color={colors.muted} />
+                    <FitText text={layer.sub} width={textW} maxLines={1} max={30} min={22} weight={400} color={colors.muted} />
                   ) : null}
                 </>
               )}
             </div>
             {i < items.length - 1 ? (
-              <Arrow from={[0, cy - bandH / 2]} to={[0, cy - bandH / 2 - gap]} color={colors.muted} width={3} progress={appear(p, start + 0.08, start + 0.16)} />
+              <Arrow from={[0, cy - bandH / 2]} to={[0, cy - bandH / 2 - gap]} color={colors.muted} width={3} progress={appear(p, start + w(0.08), start + w(0.16, 1.4))} />
             ) : null}
           </React.Fragment>
         );
@@ -514,34 +692,42 @@ export const LayeredSystemScene: React.FC<
 export const TimelineScene: React.FC<
   Base & { steps: { label: string; sub?: string }[] }
 > = ({ dur, accent, title, caption, cues, steps }) => {
-  const { p } = useP(dur);
+  const { p, w } = useP(dur);
   const items = (steps ?? []).slice(0, 5);
   const n = Math.max(1, items.length);
   const ac = accent ?? colors.user;
-  const x0 = -5;
-  const x1 = 5;
+  const x0 = -5.5;
+  const x1 = 5.5;
   const span = n > 1 ? (x1 - x0) / (n - 1) : 0;
   // A label never spills into its neighbour's slot.
-  const labelW = mu(Math.min(3.0, n > 1 ? span - 0.2 : 6));
-  const labelSize = fitTogether(items.map((st) => st.label), { width: labelW, maxLines: 3, max: 26, min: 18 }).fontSize;
+  const labelW = mu(Math.min(3.4, n > 1 ? span - 0.2 : 6));
+  const labelSize = fitTogether(items.map((st) => st.label), { width: labelW, maxLines: 3, max: 38, min: 24 }).fontSize;
+  // Baseline + numbered cards sit a little above the stage centre, labels hang below.
+  const yLine = (stageTopU() + stageBottomU(caption)) / 2 + 0.55;
   return (
-    <Shell dur={dur} accent={ac} title={title} caption={caption}>
-      <Arrow from={[x0 - 0.5, 0]} to={[x1 + 0.5, 0]} color={colors.edge} width={3} progress={appear(p, 0.1, 0.3)} />
+    <Shell dur={dur} accent={ac} title={title} caption={caption} reveal0={0.1}>
+      {/* The baseline runs BETWEEN the cards (never behind one), so a past step
+          can be dimmed with opacity in the dark and the light themes alike. */}
+      {Array.from({ length: n + 1 }, (_, k) => {
+        const from = k === 0 ? x0 - 0.9 - 0.45 : x0 + (k - 1) * span + 0.9 + 0.05;
+        const to = k === n ? x1 + 0.9 + 0.45 : x0 + k * span - 0.9 - 0.05;
+        if (n === 1 || to - from < 0.1) return null;
+        const t = 0.1 + w(k * 0.03, k * 0.12);
+        return <Arrow key={`b${k}`} from={[from, yLine]} to={[to, yLine]} color={colors.edge} width={4} progress={appear(p, t, t + w(0.1))} />;
+      })}
       {items.map((step, i) => {
         const cx = n > 1 ? x0 + i * span : 0;
         const start = cueOr(cues, i, 0.2 + i * 0.14);
-        const op = appear(p, start, start + 0.12);
-        const focus = i === items.length - 1 ? 1 : dimAt(p, cueOr(cues, i + 1, start + 0.14), 0.55);
+        const op = appear(p, start, start + w(0.12));
+        const focus = i === items.length - 1 ? 1 : dimAt(p, cueOr(cues, i + 1, start + 0.14), 0.5);
         return (
           <React.Fragment key={i}>
-            {/* Dim with brightness, not opacity: a translucent card would let
-                the baseline arrow show through it. */}
-            <div style={{ opacity: op, filter: focus < 1 ? `brightness(${focus})` : undefined }}>
-              <Card x={cx} y={0} w={1.5} h={1.0} accent={ac} fontPx={30}>{`${i + 1}`}</Card>
+            <div style={{ opacity: op * focus }}>
+              <Card x={cx} y={yLine} w={1.8} h={1.2} accent={ac} fontPx={46}>{`${i + 1}`}</Card>
             </div>
-            <div style={{ position: "absolute", left: mx(cx) - labelW / 2, top: my(-0.9), width: labelW, textAlign: "center", opacity: op }}>
+            <div style={{ position: "absolute", left: mx(cx) - labelW / 2, top: my(yLine - 0.95), width: labelW, textAlign: "center", opacity: op }}>
               <div style={{ color: colors.text, fontFamily: fonts.sans, fontSize: labelSize, fontWeight: 600, lineHeight: 1.2, textWrap: "balance", overflowWrap: "anywhere" }}>{step.label}</div>
-              {step.sub ? <FitText text={step.sub} width={labelW} maxLines={2} max={20} min={15} weight={400} color={colors.muted} style={{ marginTop: 6 }} /> : null}
+              {step.sub ? <FitText text={step.sub} width={labelW} maxLines={2} max={28} min={20} weight={400} color={colors.muted} style={{ marginTop: 8 }} /> : null}
             </div>
           </React.Fragment>
         );
@@ -560,27 +746,35 @@ export const TerminalScene: React.FC<Base & { command: string; output?: string }
   command,
   output,
 }) => {
-  const { p } = useP(dur);
+  const { p, w } = useP(dur);
   // cues[0] = command typed while spoken; cues[1] = output revealed while spoken.
   const c0 = cueOr(cues, 0, 0.12);
   const c1 = Math.max(c0 + 0.12, cueOr(cues, 1, 0.55));
-  const typed = interpolate(p, [c0, c0 + 0.38], [0, 1], { extrapolateLeft: "clamp", extrapolateRight: "clamp" });
+  const typed = interpolate(p, [c0, c0 + w(0.38, Math.max(1.2, command.length / 20))], [0, 1], { extrapolateLeft: "clamp", extrapolateRight: "clamp" });
+  const termW = 12.6;
+  // Output is mono and never re-flowed by the model: size it to its longest line.
+  const outLines = (output ?? "").split("\n");
+  const outLongest = outLines.reduce((a, b) => (b.length > a.length ? b : a), "");
+  const perChar = measureText("M", 100, 400, fonts.mono) / 100 || 0.6;
+  const outSize = Math.floor(Math.max(20, Math.min(34, (mu(termW) - 20) / Math.max(1, outLongest.length * perChar), 430 / Math.max(1, outLines.length * 1.5))));
+  const termY = output ? 1.5 : 0.1;
   return (
-    <Shell dur={dur} accent={accent ?? colors.user} title={title} caption={caption}>
-      <Terminal x={0} y={1.15} w={11} h={1.1} text={`$ ${command}`} typed={typed} opacity={appear(p, Math.max(0.03, c0 - 0.06), c0 + 0.04)} />
+    <Shell dur={dur} accent={accent ?? colors.user} title={title} caption={caption} reveal0={Math.max(0.03, c0 - 0.06)}>
+      <Terminal x={0} y={termY} w={termW} h={1.3} text={`$ ${command}`} typed={typed} opacity={appear(p, Math.max(0.03, c0 - w(0.06)), c0 + w(0.04))} />
       {output ? (
         <div
           style={{
             position: "absolute",
-            left: mx(-5.5),
-            top: my(0.2),
-            width: mu(11),
-            opacity: appear(p, c1, c1 + 0.15),
+            left: mx(-termW / 2),
+            top: my(termY - 0.95),
+            width: mu(termW),
+            opacity: appear(p, c1, c1 + w(0.15)),
             fontFamily: fonts.mono,
-            fontSize: 26,
+            fontSize: outSize,
             lineHeight: 1.5,
             color: colors.muted,
             whiteSpace: "pre-line",
+            direction: "ltr",
           }}
         >
           {output}
@@ -597,24 +791,30 @@ export const MemoryScene: React.FC<Base & { cells: MemoryCell[]; cols?: number }
   // The grid reveals progressively from the first spoken cue to the last.
   const c0 = cueOr(cues, 0, 0.12);
   const cEnd = Math.max(c0 + 0.15, lastCue(cues, 0.7));
+  // Cells as large as the stage allows (the grid used to be ~2/3 of the width).
+  const colsUsed = Math.max(1, Math.min(cols ?? 4, cells.length || 1));
+  const rows = Math.max(1, Math.ceil(cells.length / colsUsed));
+  const gap = 0.3;
+  const cellW = Math.min(3.2, (13.2 - (colsUsed - 1) * gap) / colsUsed);
+  const cellH = Math.min(1.5, (stageTopU() - stageBottomU(caption) - 0.5 - (rows - 1) * gap) / rows);
   return (
-    <Shell dur={dur} accent={ac} title={title} caption={caption}>
-      <MemoryGrid cells={cells} cols={cols ?? 4} x={0} y={0.1} reveal={appear(p, c0, cEnd)} accent={ac} />
+    <Shell dur={dur} accent={ac} title={title} caption={caption} reveal0={c0}>
+      <MemoryGrid cells={cells} cols={colsUsed} cellW={cellW} cellH={cellH} gap={gap} x={0} y={(stageTopU() + stageBottomU(caption)) / 2} reveal={appear(p, c0, cEnd)} accent={ac} />
     </Shell>
   );
 };
 
 /** A packet travelling left-to-right through a row of stages (data flow / syscall path). */
 export const FlowScene: React.FC<Base & { stages: { label: string; sub?: string; icon?: string }[] }> = ({ dur, accent, title, caption, cues, stages }) => {
-  const { p } = useP(dur);
+  const { p, w } = useP(dur);
   const items = (stages ?? []).slice(0, 5);
   const n = Math.max(1, items.length);
   const ac = accent ?? colors.success;
-  const x0 = -5;
-  const x1 = 5;
+  const x0 = -5.4;
+  const x1 = 5.4;
   const span = n > 1 ? (x1 - x0) / (n - 1) : 0;
   const xs = items.map((_, i) => (n > 1 ? x0 + i * span : 0));
-  const y = 0.2;
+  const y = (stageTopU() + stageBottomU(caption)) / 2 + 0.25;
   // The token's journey spans first-cue -> last-cue, so it sits on the stage
   // currently being narrated instead of sweeping at a fixed pace.
   const t0 = cueOr(cues, 0, 0.22);
@@ -626,35 +826,36 @@ export const FlowScene: React.FC<Base & { stages: { label: string; sub?: string;
   const active = Math.min(n - 1, Math.round(travel * (n - 1)));
   // Cards and their sub-captions stay inside their own slot; one label size
   // for every stage, fitted to the card (icon above the label).
-  const cardW = n > 1 ? Math.min(2.2, span - 0.4) : 2.4;
-  const labelW = mu(cardW) - 26;
+  const cardW = n > 1 ? Math.min(2.7, span - 0.4) : 3.0;
+  const labelW = mu(cardW) - 32;
   const hasIcon = items.some((st) => st.icon);
-  const labelFit = fitTogether(items.map((st) => st.label), { width: labelW, maxLines: hasIcon ? 2 : 3, max: 24, min: 16, lineHeight: 1.15 });
+  const labelFit = fitTogether(items.map((st) => st.label), { width: labelW, maxLines: hasIcon ? 2 : 3, max: 34, min: 22, lineHeight: 1.15 });
   const labelSize = labelFit.fontSize;
-  const cardH = Math.max(1.0, ((hasIcon ? 32 : 0) + labelFit.lines * labelSize * 1.15 + 30) / PX_PER_UNIT);
-  const subW = n > 1 ? Math.min(2.6, span - 0.15) : 3;
+  const cardH = Math.max(1.2, ((hasIcon ? 46 : 0) + labelFit.lines * labelSize * 1.15 + 40) / PX_PER_UNIT);
+  const subW = n > 1 ? Math.min(2.9, span - 0.15) : 3.4;
   return (
-    <Shell dur={dur} accent={ac} title={title} caption={caption}>
+    <Shell dur={dur} accent={ac} title={title} caption={caption} reveal0={0.1}>
       {items.slice(0, -1).map((_, i) => (
-        <Arrow key={i} from={[xs[i] + cardW / 2 + 0.05, y]} to={[xs[i + 1] - cardW / 2 - 0.05, y]} color={colors.edge} width={3} progress={appear(p, 0.1, 0.25)} />
+        <Arrow key={i} from={[xs[i] + cardW / 2 + 0.05, y]} to={[xs[i + 1] - cardW / 2 - 0.05, y]} color={colors.edge} width={4} progress={appear(p, 0.1, 0.1 + w(0.15, 1))} />
       ))}
       {items.map((st, i) => {
-        const op = appear(p, 0.12 + i * 0.06, 0.22 + i * 0.06);
+        const c = 0.12 + w(i * 0.06, i * 0.5);
+        const op = appear(p, c, c + w(0.1));
         return (
           <React.Fragment key={i}>
             <div style={{ opacity: op }}>
               <Card x={xs[i]} y={y} w={cardW} h={cardH} accent={ac} glow={i === active ? 0.85 : 0} fontPx={labelSize}>
                 <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 6 }}>
-                  {st.icon ? <Icon name={st.icon} size={26} color={ac} /> : null}
+                  {st.icon ? <Icon name={st.icon} size={38} color={ac} /> : null}
                   <div style={{ width: labelW, fontSize: labelSize, lineHeight: 1.15, textWrap: "balance", overflowWrap: "anywhere" }}>{st.label}</div>
                 </div>
               </Card>
             </div>
-            {st.sub ? <Caption x={xs[i]} y={y - cardH / 2 - 0.45} label={st.sub} color={colors.muted} size={20} width={subW} opacity={op} /> : null}
+            {st.sub ? <Caption x={xs[i]} y={y - cardH / 2 - 0.55} label={st.sub} color={colors.muted} size={27} width={subW} opacity={op} /> : null}
           </React.Fragment>
         );
       })}
-      {n > 1 ? <FlowToken from={[xs[seg], y + cardH / 2 + 0.35]} to={[xs[seg + 1], y + cardH / 2 + 0.35]} progress={segP} color={ac} opacity={appear(p, 0.2, 0.3)} /> : null}
+      {n > 1 ? <FlowToken from={[xs[seg], y + cardH / 2 + 0.35]} to={[xs[seg + 1], y + cardH / 2 + 0.35]} progress={segP} color={ac} opacity={appear(p, 0.2, 0.2 + w(0.1))} /> : null}
     </Shell>
   );
 };
@@ -673,7 +874,7 @@ export const BarChartScene: React.FC<Base & { bars?: Bar[]; groups?: string[]; s
   series,
   unit,
 }) => {
-  const { p } = useP(dur);
+  const { p, w } = useP(dur);
   const grouped = Boolean(groups && groups.length && series && series.length);
   const n = Math.max(1, grouped ? groups!.length : (bars ?? []).length);
   let prev = -1;
@@ -681,14 +882,15 @@ export const BarChartScene: React.FC<Base & { bars?: Bar[]; groups?: string[]; s
     // Cues keep their spoken order; a missing cue falls back to an even stagger.
     const start = Math.max(prev + 0.03, cueOr(cues, i, 0.15 + (i * 0.45) / Math.max(1, n - 1)));
     prev = start;
-    return appear(p, start, start + 0.1);
+    return appear(p, start, start + w(0.1));
   });
-  const width = 1480;
+  const width = 1660;
   const bottom = stageBottom(caption);
+  const firstBar = cueOr(cues, 0, 0.15);
   return (
-    <Shell dur={dur} accent={accent ?? colors.user} title={title} caption={caption}>
-      <div style={{ position: "absolute", left: (WIDTH - width) / 2, top: STAGE_TOP + 20, width, height: bottom - STAGE_TOP - 20 }}>
-        <BarChart bars={bars} groups={groups} series={series} unit={unit} reveal={reveal} width={width} height={bottom - STAGE_TOP - 20} />
+    <Shell dur={dur} accent={accent ?? colors.user} title={title} caption={caption} reveal0={firstBar}>
+      <div style={{ position: "absolute", left: (WIDTH - width) / 2, top: STAGE_TOP + 16, width, height: bottom - STAGE_TOP - 16 }}>
+        <BarChart bars={bars} groups={groups} series={series} unit={unit} reveal={reveal} width={width} height={bottom - STAGE_TOP - 16} />
       </div>
     </Shell>
   );
@@ -698,14 +900,17 @@ export const BarChartScene: React.FC<Base & { bars?: Bar[]; groups?: string[]; s
 export const CounterScene: React.FC<
   Base & { value: number; prefix?: string; suffix?: string; label?: string; decimals?: number }
 > = ({ dur, accent, title, caption, value, prefix, suffix, label, decimals }) => {
-  const { p } = useP(dur);
+  const { p, w } = useP(dur);
   const ac = accent ?? colors.kernel;
+  // Mono digits ~0.6 em; prefix/suffix render at half size (see Counter).
+  const chars = value.toFixed(decimals ?? 0).length * 1.08 + 0.5 * ((prefix ?? "").length + (suffix ?? "").length);
+  const counterSize = Math.floor(Math.max(90, Math.min(220, 1640 / Math.max(1, chars * 0.62))));
   return (
     <Shell dur={dur} accent={ac} title={title} caption={caption} accentDefault={colors.kernel}>
-      <div style={{ position: "absolute", left: 0, width: WIDTH, top: my(0.7), display: "flex", flexDirection: "column", alignItems: "center", gap: 24 }}>
-        <Counter value={value} progress={appear(p, 0.15, 0.7)} prefix={prefix} suffix={suffix} decimals={decimals ?? 0} color={ac} />
+      <div style={{ position: "absolute", left: 0, width: WIDTH, top: STAGE_TOP, height: stageBottom(caption) - STAGE_TOP, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 30 }}>
+        <Counter value={value} progress={appear(p, w(0.15, 1.2), w(0.15, 1.2) + w(0.55, 3))} prefix={prefix} suffix={suffix} decimals={decimals ?? 0} color={ac} fontSize={counterSize} />
         {label ? (
-          <span style={{ color: colors.text, fontFamily: fonts.sans, fontSize: 36, fontWeight: 600, opacity: appear(p, 0.3, 0.5) }}>{label}</span>
+          <FitText text={label} width={1500} maxLines={2} max={56} min={36} weight={600} style={{ opacity: appear(p, w(0.3, 2), w(0.3, 2) + w(0.2)) }} />
         ) : null}
       </div>
     </Shell>
@@ -726,13 +931,15 @@ const mediaTransform = (p: number, motion: MediaBase["motion"]): string => {
 };
 
 const MediaChrome: React.FC<MediaBase & {children: React.ReactNode}> = ({dur, title, caption, credit, accent, children}) => {
-  const {p} = useP(dur);
+  const { p, w } = useP(dur);
   return (
-    <AbsoluteFill style={{backgroundColor: colors.bg, overflow: "hidden"}}>
+    // Text over a photo sits on a dark gradient in every theme: ON_DARK keeps
+    // it light even in the paper theme.
+    <AbsoluteFill style={{...ON_DARK, backgroundColor: colors.bg, overflow: "hidden"}}>
       {children}
       <AbsoluteFill style={{background: "linear-gradient(180deg, rgba(5,8,13,.74) 0%, rgba(5,8,13,.06) 36%, rgba(5,8,13,.18) 62%, rgba(5,8,13,.86) 100%)"}} />
-      {title ? <TitleBar label={title} opacity={appear(p, 0.02, 0.1)} /> : null}
-      {caption ? <Caption x={0} y={-2.75} label={caption} color={colors.text} size={31} opacity={appear(p, 0.56, 0.68)} width={11.5} /> : null}
+      {title ? <TitleBar label={title} accent={accent ?? colors.user} opacity={appear(p, 0, w(0.1))} /> : null}
+      {caption ? <Caption x={0} y={-2.85} label={caption} color={colors.text} size={38} opacity={appear(p, 0.56, 0.56 + w(0.12))} width={12.5} /> : null}
       {credit ? (
         <div style={{position: "absolute", right: 42, bottom: 28, color: "rgba(236,241,248,.62)", fontFamily: fonts.sans, fontSize: 18}}>
           {credit}
@@ -745,7 +952,7 @@ const MediaChrome: React.FC<MediaBase & {children: React.ReactNode}> = ({dur, ti
 
 /** Licensed still with deterministic editorial camera movement. */
 export const ImageScene: React.FC<MediaBase> = ({dur, src, motion = "ken-burns", ...rest}) => {
-  const {p} = useP(dur);
+  const { p } = useP(dur);
   return (
     <MediaChrome dur={dur} src={src} motion={motion} {...rest}>
       <Img
@@ -764,7 +971,7 @@ export const FootageScene: React.FC<MediaBase & {mediaDurationSeconds?: number}>
   mediaDurationSeconds = 8,
   ...rest
 }) => {
-  const {p} = useP(dur);
+  const { p } = useP(dur);
   const {fps} = useVideoConfig();
   const loopFrames = Math.max(1, Math.round(mediaDurationSeconds * fps));
   return (
@@ -809,7 +1016,7 @@ const stripFigureLabel = (caption: string, label?: string): string => {
 export const FigureScene: React.FC<
   Base & { src: string; aspect?: number; callouts?: FigureCallout[]; credit?: string; figureLabel?: string }
 > = ({ dur, accent, title, caption: rawCaption, cues, src, aspect = 1.4, callouts = [], credit, figureLabel }) => {
-  const { p } = useP(dur);
+  const { p, w } = useP(dur);
   const ac = accent ?? colors.user;
   const caption = rawCaption ? stripFigureLabel(rawCaption, figureLabel) : rawCaption;
   const items = callouts.filter((c) => c && c.label).slice(0, 5);
@@ -820,14 +1027,14 @@ export const FigureScene: React.FC<
   // Stage: below the title bar, above the caption line. The figure and its
   // callout list are laid out as one group centred in the stage: list on the
   // right for upright figures, a row of chips below for wide ones.
-  const top = 150;
+  const top = STAGE_TOP - 6;
   const bottom = stageBottom(caption);
-  const left = 90;
-  const right = WIDTH - 90;
-  const creditH = credit ? 38 : 0;
-  const pad = 22;
-  const gap = 64;
-  const listW = 560;
+  const left = 64;
+  const right = WIDTH - 64;
+  const creditH = credit ? 34 : 0;
+  const pad = 18;
+  const gap = 56;
+  const listW = 520;
   const layout = n === 0 ? "alone" : wide ? "stacked" : "side";
   const labels = items.map((c) => c.label);
   // Stacked: ONE row of equal chips (never wraps onto the caption), every
@@ -835,10 +1042,10 @@ export const FigureScene: React.FC<
   const chipGap = 16;
   const chipW = Math.min(440, (right - left - (n - 1) * chipGap) / Math.max(1, n));
   const chipBadge = 38;
-  const chipFit = fitTogether(labels, { width: chipW - 32 - chipBadge - 12, maxLines: 2, max: 28, min: 19 });
+  const chipFit = fitTogether(labels, { width: chipW - 32 - chipBadge - 12, maxLines: 2, max: 32, min: 22 });
   const rowH = Math.max(chipBadge, chipFit.lines * chipFit.fontSize * 1.18) + 24;
   // Side: a column of callouts beside the figure, labels on <= 2 lines.
-  const listFit = fitTogether(labels, { width: listW - 40 - 44 - 18, maxLines: 2, max: 32, min: 24 });
+  const listFit = fitTogether(labels, { width: listW - 40 - 48 - 18, maxLines: 3, max: 36, min: 26 });
   const availW = (layout === "side" ? right - left - listW - gap : right - left) - 2 * pad;
   const availH = bottom - top - 2 * pad - creditH - (layout === "stacked" ? rowH + 24 : 0);
   let imgW = availW;
@@ -882,7 +1089,7 @@ export const FigureScene: React.FC<
   };
   const summary = anyBox ? beat(p, returnAt, returnAt + 2 * half) : 0;
 
-  const enter = appear(p, 0, 0.06);
+  const enter = appear(p, 0, w(0.06));
   // A slow push-in keeps the frame alive between callouts (no frozen stretch).
   const drift = 1 + 0.018 * p;
 
@@ -922,7 +1129,7 @@ export const FigureScene: React.FC<
           boxSizing: "border-box",
           background: "#FFFFFF",
           borderRadius: 16,
-          boxShadow: "0 28px 70px rgba(0,0,0,.5)",
+          boxShadow: shadows.lift,
           opacity: enter,
           transform: `translateY(${(1 - enter) * 24}px) scale(${drift})`,
         }}
@@ -1028,7 +1235,7 @@ export const FigureScene: React.FC<
                   transform: layout === "stacked" ? `translateY(${(1 - shown) * 18}px)` : `translateX(${(1 - shown) * 28}px)`,
                 }}
               >
-                {badge(i, layout === "stacked" ? chipBadge : 44, 1)}
+                {badge(i, layout === "stacked" ? chipBadge : 48, 1)}
                 <div
                   style={{
                     minWidth: 0,
@@ -1060,7 +1267,7 @@ export const QuoteScene: React.FC<Base & { quote: string; author?: string }> = (
   quote = "",
   author,
 }) => {
-  const { p } = useP(dur);
+  const { p, w } = useP(dur);
   const ac = accent ?? colors.user;
   const cQuote = cueOr(cues, 0, 0.12);
   const cAuthor = Math.max(cQuote + 0.1, cueOr(cues, 1, 0.6));
@@ -1085,7 +1292,7 @@ export const QuoteScene: React.FC<Base & { quote: string; author?: string }> = (
             fontSize: 180,
             lineHeight: "120px",
             color: ac,
-            opacity: appear(p, 0.04, 0.12) * 0.45,
+            opacity: appear(p, w(0.04), w(0.04) + w(0.08)) * 0.45,
             fontFamily: fonts.sans,
           }}
         >
@@ -1098,7 +1305,7 @@ export const QuoteScene: React.FC<Base & { quote: string; author?: string }> = (
               marginTop: mu(0.5),
               fontSize: 34,
               color: colors.muted,
-              opacity: appear(p, cAuthor, cAuthor + 0.1),
+              opacity: appear(p, cAuthor, cAuthor + w(0.1)),
               fontFamily: fonts.sans,
             }}
           >
@@ -1133,8 +1340,8 @@ const fnFromPoints = (points: [number, number][]) => (x: number): number => {
   return points[points.length - 1][1];
 };
 
-const SplitPanelView: React.FC<{ panel: SplitPanel; p: number; start: number; accent: string }> = ({ panel, p, start, accent }) => {
-  const reveal = appear(p, start, start + 0.12);
+const SplitPanelView: React.FC<{ panel: SplitPanel; p: number; start: number; accent: string; w: (frac: number, maxSeconds?: number) => number }> = ({ panel, p, start, accent, w }) => {
+  const reveal = appear(p, start, start + w(0.12));
   const wrap = (children: React.ReactNode) => (
     <div
       style={{
@@ -1153,15 +1360,21 @@ const SplitPanelView: React.FC<{ panel: SplitPanel; p: number; start: number; ac
     </div>
   );
   if (panel.kind === "code") {
-    return wrap(<CodeBlock code={panel.code} lang={panel.lang ?? "python"} fontSize={26} startAt={start} title={panel.codeTitle} accent={accent} />);
+    // Half-width panel: fit the longest line and the line count (code never wraps).
+    const lines = panel.code.replace(/\n+$/, "").split("\n");
+    const longest = lines.reduce((a, b) => (b.length > a.length ? b : a), "");
+    const perChar = measureText("M", 100, 400, fonts.mono) / 100 || 0.6;
+    const size = Math.floor(Math.max(18, Math.min(32, 800 / Math.max(1, longest.length * perChar), 560 / Math.max(1, lines.length * 1.55))));
+    return wrap(<CodeBlock code={panel.code} lang={panel.lang ?? "python"} fontSize={size} startAt={start} title={panel.codeTitle} accent={accent} />);
   }
   if (panel.kind === "terminal") {
     const text = `$ ${panel.command}${panel.output ? "\n" + panel.output : ""}`;
     return wrap(
       <pre
         style={{
+          ...ON_DARK,
           fontFamily: fonts.mono,
-          fontSize: 26,
+          fontSize: 30,
           color: colors.text,
           background: "#101722",
           border: `2px solid ${accent}`,
@@ -1181,7 +1394,7 @@ const SplitPanelView: React.FC<{ panel: SplitPanel; p: number; start: number; ac
     return wrap(
       <div style={{ display: "flex", flexDirection: "column", gap: 28, alignItems: "center" }}>
         {panel.formulas.map((tex, i) => (
-          <MathFormula key={i} tex={tex} display fontSize={48} color={colors.text} delay={start + i * 0.12} />
+          <MathFormula key={i} tex={tex} display fontSize={texFontSize(tex, 64, 820, 30)} color={colors.text} delay={start + i * 0.12} />
         ))}
       </div>,
     );
@@ -1190,12 +1403,12 @@ const SplitPanelView: React.FC<{ panel: SplitPanel; p: number; start: number; ac
     return wrap(
       <div style={{ display: "flex", flexDirection: "column", gap: 22, alignItems: "flex-start" }}>
         {panel.heading ? (
-          <div style={{ fontSize: 36, fontWeight: 700, color: accent, fontFamily: fonts.sans, marginBottom: 8 }}>{panel.heading}</div>
+          <div style={{ fontSize: 46, fontWeight: 700, color: accent, fontFamily: fonts.sans, marginBottom: 8 }}>{panel.heading}</div>
         ) : null}
         {panel.bullets.map((b, i) => (
           <div
             key={i}
-            style={{ fontSize: 32, color: colors.text, fontFamily: fonts.sans, opacity: appear(p, start + 0.1 + i * 0.1, start + 0.2 + i * 0.1) }}
+            style={{ fontSize: 40, lineHeight: 1.25, color: colors.text, fontFamily: fonts.sans, opacity: appear(p, start + 0.1 + i * 0.1, start + 0.1 + i * 0.1 + w(0.1)) }}
           >
             {"• "}
             {b}
@@ -1209,10 +1422,10 @@ const SplitPanelView: React.FC<{ panel: SplitPanel; p: number; start: number; ac
       fn={fnFromPoints(panel.points)}
       xRange={panel.xRange}
       yRange={panel.yRange}
-      width={760}
-      height={520}
+      width={860}
+      height={600}
       color={accent}
-      drawProgress={beat(p, start, start + 0.33)}
+      drawProgress={beat(p, start, start + w(0.33, 4))}
       xLabel={panel.xLabel ?? "x"}
       yLabel={panel.yLabel ?? "y"}
     />,
@@ -1221,21 +1434,21 @@ const SplitPanelView: React.FC<{ panel: SplitPanel; p: number; start: number; ac
 
 /** Two live panels side by side (cause/effect, code + its result). */
 export const SplitFocusScene: React.FC<Base & { left: SplitPanel; right: SplitPanel }> = ({ dur, accent, title, caption, cues, left, right }) => {
-  const { p } = useP(dur);
+  const { p, w } = useP(dur);
   const ac = accent ?? colors.user;
   const cLeft = cueOr(cues, 0, 0.14);
   const cRight = Math.max(cLeft + 0.05, cueOr(cues, 1, 0.4));
   return (
-    <Shell dur={dur} accent={ac} title={title} caption={caption}>
-      <div style={{ position: "absolute", left: 0, top: 200, width: WIDTH, height: 720, display: "flex" }}>
+    <Shell dur={dur} accent={ac} title={title} caption={caption} reveal0={cLeft}>
+      <div style={{ position: "absolute", left: 0, top: STAGE_TOP + 10, width: WIDTH, height: stageBottom(caption) - STAGE_TOP - 20, display: "flex" }}>
         <div style={{ width: WIDTH / 2, height: "100%", position: "relative" }}>
-          <SplitPanelView panel={left} p={p} start={cLeft} accent={ac} />
+          <SplitPanelView panel={left} p={p} start={cLeft} accent={ac} w={w} />
         </div>
         <div style={{ width: WIDTH / 2, height: "100%", position: "relative" }}>
-          <SplitPanelView panel={right} p={p} start={cRight} accent={colors.success} />
+          <SplitPanelView panel={right} p={p} start={cRight} accent={colors.success} w={w} />
         </div>
       </div>
-      <div style={{ position: "absolute", left: WIDTH / 2 - 1, top: 210, width: 2, height: 700, background: colors.edge, opacity: 0.5 }} />
+      <div style={{ position: "absolute", left: WIDTH / 2 - 1, top: STAGE_TOP + 30, width: 2, height: stageBottom(caption) - STAGE_TOP - 60, background: colors.edge, opacity: 0.5 }} />
     </Shell>
   );
 };
@@ -1245,7 +1458,7 @@ type CanvasItem = { id: string; label: string; x: number; y: number; sub?: strin
 
 /** Camera zooms/pans across a virtual canvas, focusing each path stop in turn. */
 export const ZoomNarrativeScene: React.FC<Base & { canvas: CanvasItem[]; path: string[] }> = ({ dur, accent, title, cues, canvas, path }) => {
-  const { p } = useP(dur);
+  const { p, w } = useP(dur);
   const ac = accent ?? colors.user;
   const byId: Record<string, CanvasItem> = Object.fromEntries(canvas.map((c) => [c.id, c]));
   const stops = path.map((id) => byId[id]).filter(Boolean) as CanvasItem[];
@@ -1282,12 +1495,12 @@ export const ZoomNarrativeScene: React.FC<Base & { canvas: CanvasItem[]; path: s
   return (
     <AbsoluteFill>
       <AmbientBackground accent={ac} />
-      {title ? <TitleBar label={title} opacity={appear(p, 0, 0.08)} /> : null}
+      {title ? <TitleBar label={title} accent={ac} opacity={appear(p, 0, w(0.08))} /> : null}
       <AbsoluteFill style={{ transform: `translate(${tx}px, ${ty}px) scale(${scale})`, transformOrigin: "center center" }}>
         {canvas.map((item) => {
           const stopIdx = path.indexOf(item.id);
           const focusT = times[stopIdx >= 0 ? stopIdx : 0];
-          const reveal = appear(p, focusT, focusT + 0.1);
+          const reveal = appear(p, focusT, focusT + w(0.1));
           return (
             <div key={item.id} style={{ opacity: 0.32 + 0.68 * reveal }}>
               <Card x={item.x} y={item.y} w={2.4} h={1.2} accent={ac} glow={reveal} fontPx={28}>
@@ -1319,7 +1532,7 @@ const NET_GROUP_COLORS = [colors.user, colors.success, colors.purple, colors.ker
 
 /** Animated node-link graph; nodes light up on cue, edges draw after both ends. */
 export const NetworkMapScene: React.FC<Base & { nodes: NetNode[]; links: NetLink[] }> = ({ dur, accent, title, caption, cues, nodes, links }) => {
-  const { p } = useP(dur);
+  const { p, w } = useP(dur);
   const ac = accent ?? colors.user;
   const indexOf: Record<string, number> = Object.fromEntries(nodes.map((n, i) => [n.id, i]));
   const byId: Record<string, NetNode> = Object.fromEntries(nodes.map((n) => [n.id, n]));
@@ -1327,20 +1540,20 @@ export const NetworkMapScene: React.FC<Base & { nodes: NetNode[]; links: NetLink
   const colorFor = (n: NetNode) => NET_GROUP_COLORS[groups.indexOf(n.group ?? "_") % NET_GROUP_COLORS.length] ?? ac;
   const nodeCue = (i: number) => cueOr(cues, i, 0.12 + (i * 0.6) / Math.max(1, nodes.length));
   return (
-    <Shell dur={dur} accent={ac} title={title} caption={caption}>
+    <Shell dur={dur} accent={ac} title={title} caption={caption} reveal0={nodeCue(0)}>
       {links.map((lk, i) => {
         const a = byId[lk.a];
         const b = byId[lk.b];
         if (!a || !b) return null;
         const start = Math.max(nodeCue(indexOf[lk.a] ?? 0), nodeCue(indexOf[lk.b] ?? 0));
-        const progress = beat(p, start, start + 0.16, "linear");
-        return <Arrow key={`l${i}`} from={[a.x, a.y]} to={[b.x, b.y]} color={colors.edge} width={2.5} progress={progress} opacity={0.7} />;
+        const progress = beat(p, start, start + w(0.16, 1.2), "linear");
+        return <Arrow key={`l${i}`} from={[a.x, a.y]} to={[b.x, b.y]} color={colors.edge} width={3} progress={progress} opacity={0.8} />;
       })}
       {nodes.map((n, i) => {
         const reveal = appear(p, nodeCue(i), nodeCue(i) + 0.1);
         return (
           <div key={n.id} style={{ opacity: reveal }}>
-            <Card x={n.x} y={n.y} w={1.9} h={0.82} accent={colorFor(n)} glow={reveal * 0.8} fontPx={22}>
+            <Card x={n.x} y={n.y} w={2.2} h={0.95} accent={colorFor(n)} glow={reveal * 0.8} fontPx={28}>
               {n.label}
             </Card>
           </div>

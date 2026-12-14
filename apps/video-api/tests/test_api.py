@@ -90,6 +90,47 @@ def test_cinematic_manim_is_rejected_as_request_validation(client: TestClient) -
     assert "requires render_engine='remotion'" in response.text
 
 
+def test_art_direction_defaults_to_auto(client: TestClient) -> None:
+    job_id = _create_job(client)
+    body = client.get(f"/v1/videos/{job_id}").json()
+    assert body["art_direction"] == "auto"
+    with SessionLocal() as session:
+        config = json.loads(session.get(VideoJob, job_id).production_config)
+    assert config["art_direction"] == "auto"
+
+
+def test_requested_art_direction_is_persisted_and_selects_remotion(client: TestClient) -> None:
+    # A palette only exists in the Remotion renderer: without an explicit
+    # engine, asking for one selects Remotion (like a document or cinematic).
+    job_id = _create_job(client, art_direction="paper")
+    body = client.get(f"/v1/videos/{job_id}").json()
+    assert body["art_direction"] == "paper"
+    assert body["render_engine"] == "remotion"
+
+
+def test_art_direction_with_manim_is_rejected(client: TestClient) -> None:
+    response = client.post(
+        "/v1/videos",
+        json={
+            "prompt": "Explain how virtual memory and page tables work together",
+            "render_engine": "manim",
+            "art_direction": "carbon",
+        },
+    )
+    assert response.status_code == 422
+    assert "art_direction requires render_engine='remotion'" in response.text
+    # "auto" stays valid with Manim (nothing is imposed).
+    _create_job(client, render_engine="manim", art_direction="auto")
+
+
+def test_unknown_art_direction_is_rejected(client: TestClient) -> None:
+    response = client.post(
+        "/v1/videos",
+        json={"prompt": "Explain how virtual memory and page tables work together", "art_direction": "neon"},
+    )
+    assert response.status_code == 422
+
+
 def test_status_not_found(client: TestClient) -> None:
     assert client.get(f"/v1/videos/{uuid.uuid4()}").status_code == 404
 
