@@ -18,8 +18,8 @@ doctor:
 	@command -v docker >/dev/null || { echo "Docker is not installed or not in PATH"; exit 1; }
 	@version="$$(docker compose version --short | sed 's/^v//')"; \
 	major="$${version%%.*}"; rest="$${version#*.}"; minor="$${rest%%.*}"; \
-	if [ "$$major" -lt 2 ] || { [ "$$major" -eq 2 ] && [ "$$minor" -lt 20 ]; }; then \
-		echo "Docker Compose >= 2.20 is required (found $$version)"; exit 1; \
+	if [ "$$major" -lt 2 ] || { [ "$$major" -eq 2 ] && [ "$$minor" -lt 24 ]; }; then \
+		echo "Docker Compose >= 2.24 is required (found $$version)"; exit 1; \
 	fi; \
 	echo "Docker Compose $$version"
 	@docker compose config --quiet

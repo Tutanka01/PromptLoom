@@ -16,11 +16,13 @@ import pytest
 from video_api.config import Settings
 from video_api.db import SessionLocal
 from video_api.models import VideoJob
+from video_api.pipeline.commands import CommandExecutionError
 from video_api.pipeline.engine import RemotionEngine
 from video_api.pipeline.llm import LLMClient
 from video_api.pipeline.production import JobCancelled
 from video_api.pipeline.remotion_blueprint import fake_remotion_blueprint
 from video_api.pipeline.substep import TTSSegmentReporter
+from video_api.pipeline.voice import TTS_SERVER_ERROR_MARKER, VoiceInfrastructureError
 from video_api.schemas import RemotionBlueprint
 
 from .test_pipeline_flow import _pipeline
@@ -341,3 +343,71 @@ def test_voice_failure_does_not_invalidate_any_scene_code(tmp_path: Path, monkey
             pipeline._run_with_repairs(session, job, workspace, runner, workspace / "reports")
 
     assert forgotten == []
+
+
+def _voice_command_failure(workspace: Path, last_line: str) -> CommandExecutionError:
+    tail = f"Traceback (most recent call last):\n  ...\n{last_line}\n"
+    return CommandExecutionError(["voice"], "voice.log", workspace / "logs" / "voice.log", tail)
+
+
+_SERVER_FAILURES = {
+    "unreachable": (
+        "TTS server unreachable at http://tts:8100/v1/tts/batch: [Errno 111] Connection refused"
+    ),
+    "mismatch": (
+        "TTS server returned HTTP 409 for http://tts:8100/v1/tts/batch: "
+        "{\"detail\":\"this server runs 'OpenMOSS-Team/MOSS-TTS-v1.5' (TTS_SERVER_ENGINE=moss)\"}"
+    ),
+    "restart": "TTS server job 3f2a failed: interrupted by server restart",
+}
+
+
+@pytest.mark.parametrize("overlap", [True, False], ids=["overlap", "serial"])
+@pytest.mark.parametrize("kind", sorted(_SERVER_FAILURES))
+def test_tts_server_failure_fails_the_job_without_any_repair(
+    tmp_path: Path, monkeypatch, kind: str, overlap: bool
+) -> None:
+    """Rewriting the narration cannot bring a TTS server back: no LLM repair,
+    and the server's own message is the job error."""
+    pipeline, job_id, workspace = _overlap_pipeline(
+        tmp_path, monkeypatch, f"job-voice-infra-{kind}-{overlap}", overlap, max_repairs=2
+    )
+    message = _SERVER_FAILURES[kind]
+    runner = _VoiceRunner(
+        voice_error=_voice_command_failure(workspace, f"{TTS_SERVER_ERROR_MARKER} {message}")
+    )
+
+    with SessionLocal() as session:
+        job = session.get(VideoJob, job_id)
+        with pytest.raises(VoiceInfrastructureError) as raised:
+            pipeline._run_with_repairs(session, job, workspace, runner, workspace / "reports")
+        assert job.current_step == "voice_generation"
+
+    assert str(raised.value).startswith(message)
+    pipeline.engine.repair_blueprint.assert_not_called()
+    assert runner.calls.count("voice.log") == 1
+    assert not (workspace / "attempt_0_error.txt").exists()
+
+
+def test_a_voice_failure_a_rewrite_can_fix_still_goes_to_repair(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # HTTP 413 (a segment too long) carries no marker: a shorter narration fixes it.
+    pipeline, job_id, workspace = _overlap_pipeline(
+        tmp_path, monkeypatch, "job-voice-413", False, max_repairs=1
+    )
+    runner = _VoiceRunner(
+        voice_error=_voice_command_failure(
+            workspace,
+            "RuntimeError: TTS server returned HTTP 413 for http://tts:8100/v1/tts/batch: "
+            "{\"detail\":\"segment 'Scene3' exceeds 2000 characters\"}",
+        )
+    )
+
+    with SessionLocal() as session:
+        job = session.get(VideoJob, job_id)
+        with pytest.raises(CommandExecutionError):
+            pipeline._run_with_repairs(session, job, workspace, runner, workspace / "reports")
+
+    assert pipeline.engine.repair_blueprint.call_count == 1
+    assert runner.calls.count("voice.log") == 2

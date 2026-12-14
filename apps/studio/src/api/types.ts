@@ -119,8 +119,8 @@ export interface DocumentResponse {
   created_at: string;
 }
 
-// Engine families exposed by GET /v1/voices (moss covers moss + moss-remote).
-export type VoiceEngine = "kokoro" | "openai" | "moss" | "chatterbox" | (string & {});
+// Engine families exposed by GET /v1/voices (qwen3 = qwen3-remote; moss covers moss + moss-remote).
+export type VoiceEngine = "qwen3" | "kokoro" | "openai" | "moss" | "chatterbox" | (string & {});
 
 export interface VoiceInfo {
   id: string;

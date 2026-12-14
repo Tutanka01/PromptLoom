@@ -1,7 +1,7 @@
 [project]
 name = "moss-tts-server"
 version = "0.1.0"
-description = "GPU microservice serving OpenMOSS-Team/MOSS-TTS-v1.5 over HTTP for the Kernel Videos pipeline."
+description = "GPU microservice serving Qwen3-TTS (default) or MOSS-TTS over HTTP for the Kernel Videos pipeline."
 requires-python = ">=3.11"
 dependencies = [
   "fastapi>=0.115,<1",
@@ -26,6 +26,14 @@ gpu = [
   "numpy>=1.26",
   "soundfile>=0.12",
 ]
+# One engine per image (Dockerfile build arg TTS_SERVER_ENGINE): the two
+# engines need incompatible transformers majors. flash-attn stays out on
+# purpose (compiled, arch-specific): attention falls back to SDPA.
+# Official Qwen3-TTS package (pure Python); pins transformers==4.57.3.
+qwen3 = ["qwen-tts==0.1.1"]
+# The pinned MOSS remote code imports transformers 5 APIs
+# (transformers.initialization, PreTrainedConfig).
+moss = ["transformers>=5.0"]
 test = [
   "pytest>=8.3,<9",
   "httpx>=0.27,<1",

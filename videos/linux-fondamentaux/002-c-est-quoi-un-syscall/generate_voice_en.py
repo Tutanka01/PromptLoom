@@ -11,7 +11,9 @@ import os
 import shutil
 import shlex
 import subprocess
+import sys
 import time
+import traceback
 import wave
 from pathlib import Path
 
@@ -449,6 +451,19 @@ def generate_moss(
             print(f"Using generated {key} audio as MOSS voice reference for following segments")
 
 
+# Last line printed on a TTSServerError; the video worker (video_api.pipeline.voice)
+# reads it to fail the job without an LLM repair, keeping the server's message.
+TTS_SERVER_ERROR_MARKER = "TTS_SERVER_ERROR:"
+
+
+class TTSServerError(RuntimeError):
+    """The TTS server refused, lost or failed the batch: rewriting the narration cannot fix it."""
+
+
+class TTSServerUnreachable(TTSServerError):
+    """The TTS server did not answer at all (refused, DNS, network timeout)."""
+
+
 def _request_json(method: str, url: str, api_key: str, payload: dict | None = None, timeout: float = 120.0) -> dict:
     import urllib.error
     import urllib.request
@@ -469,9 +484,14 @@ def _request_json(method: str, url: str, api_key: str, payload: dict | None = No
             detail = error.read().decode("utf-8", "replace")[:500]
         except Exception:
             detail = ""
-        raise RuntimeError(f"TTS server returned HTTP {error.code} for {url}: {detail}") from error
-    except urllib.error.URLError as error:
-        raise RuntimeError(f"TTS server unreachable at {url}: {error.reason}") from error
+        message = f"TTS server returned HTTP {error.code} for {url}: {detail}"
+        # 413 = a segment too long or too many segments: a shorter narration fixes it.
+        if error.code == 413:
+            raise RuntimeError(message) from error
+        raise TTSServerError(message) from error
+    except (urllib.error.URLError, TimeoutError) as error:
+        reason = getattr(error, "reason", error)
+        raise TTSServerUnreachable(f"TTS server unreachable at {url}: {reason}") from error
 
 
 def _download_file(url: str, api_key: str, dest: Path, timeout: float = 600.0) -> None:
@@ -486,7 +506,7 @@ def _download_file(url: str, api_key: str, dest: Path, timeout: float = 600.0) -
         with urllib.request.urlopen(request, timeout=timeout) as response, dest.open("wb") as handle:
             shutil.copyfileobj(response, handle)
     except urllib.error.URLError as error:
-        raise RuntimeError(f"Failed to download {url}: {error}") from error
+        raise TTSServerError(f"Failed to download {url}: {error}") from error
 
 
 def _validate_moss_wav(path: Path, expected_duration: float | None = None) -> float:
@@ -625,26 +645,115 @@ def generate_moss_remote(
         "segments": pending,
         "reference_audio_b64": reference_b64,
     }
+    _run_remote_batch(base, api_key, payload, timeout_seconds, poll_seconds, "MOSS TTS")
+
+
+def generate_qwen3_remote(
+    segments: list[dict],
+    server_url: str,
+    api_key: str,
+    model_id: str,
+    model_revision: str,
+    language: str,
+    reference_audio: str,
+    reference_text: str,
+    force: bool,
+    timeout_seconds: float,
+    poll_seconds: float = 2.0,
+) -> None:
+    """Synthesize the missing segments with Qwen3-TTS on the remote GPU server.
+
+    Every segment clones the same fixed voice-bank reference: the clip and its
+    exact transcript are uploaded with the batch (the server is another
+    machine). There is no anchoring on a generated segment. The server rejects
+    a different model/revision (HTTP 409) or an unsupported language (422).
+    """
+    if not server_url.strip():
+        raise SystemExit(
+            "qwen3-remote engine requires --tts-server-url (or VIDEO_API_TTS_SERVER_URL)."
+        )
+    if not reference_audio:
+        raise SystemExit(
+            "qwen3-remote needs a voice: set VIDEO_API_QWEN3_TTS_VOICE to a voice-bank id "
+            "or pass `voice` in the request (VIDEO_API_QWEN3_TTS_REFERENCE_AUDIO is empty)."
+        )
+    reference_path = Path(reference_audio)
+    if not reference_path.is_file():
+        raise SystemExit(f"Qwen3 voice reference not found: {reference_path}")
+    base = server_url.strip().rstrip("/")
+    pending = [
+        {"key": segment["key"], "text": segment["text"]}
+        for segment in segments
+        if not should_skip_existing(segment["key"], force)
+    ]
+    if not pending:
+        print("All segments already exist locally; skipping the TTS server call")
+        return
+    reference_text = reference_text.strip()
+    if not reference_text:
+        print(
+            f"Warning: voice {reference_path.name} has no reference_text: Qwen3 falls back to "
+            "speaker-embedding-only cloning (lower quality). Add the clip's exact transcript "
+            "to its voice-bank sidecar."
+        )
+    print(f"Uploading {reference_path.name} as the Qwen3 voice reference")
+    payload = {
+        "model": model_id or None,
+        "model_revision": model_revision or None,
+        "language": language,
+        "consistent_voice": False,
+        "segments": pending,
+        "reference_audio_b64": base64.b64encode(reference_path.read_bytes()).decode("ascii"),
+        "reference_text": reference_text or None,
+    }
+    _run_remote_batch(base, api_key, payload, timeout_seconds, poll_seconds, "Qwen3 TTS")
+
+
+def _run_remote_batch(
+    base: str,
+    api_key: str,
+    payload: dict,
+    timeout_seconds: float,
+    poll_seconds: float,
+    label: str,
+) -> None:
+    """Submit one batch to the TTS server, then download each WAV as it lands."""
+    pending = payload["segments"]
     print(f"Submitting {len(pending)} segment(s) to TTS server {base}")
     created = _request_json("POST", f"{base}/v1/tts/batch", api_key, payload)
     job_url = f"{base}/v1/jobs/{created['job_id']}"
 
+    # A server that answers is waited for, however slow: on a CPU one segment
+    # (or the first model download) can outlast any fixed budget, and giving up
+    # would leave the server synthesizing for nobody while a retry queues behind
+    # it. The worker's command timeout bounds the whole step; timeout_seconds
+    # only bounds how long the server may stay unreachable mid-job.
     deadline = time.monotonic() + timeout_seconds
     reported_done = -1
     pending_keys = {segment["key"] for segment in pending}
     downloaded_keys: set[str] = set()
     while True:
-        state = _request_json("GET", job_url, api_key)
+        try:
+            state = _request_json("GET", job_url, api_key)
+        except TTSServerUnreachable as error:
+            if time.monotonic() > deadline:
+                raise TTSServerError(
+                    f"TTS server job {created['job_id']}: server unreachable for more than "
+                    f"{timeout_seconds:.0f}s ({error})"
+                ) from error
+            time.sleep(poll_seconds)
+            continue
+        deadline = time.monotonic() + timeout_seconds
         state_segments = state.get("segments", [])
         seen_keys: set[str] = set()
         for remote_segment in state_segments:
             key = remote_segment.get("key")
             if key not in pending_keys:
-                raise RuntimeError(
+                raise TTSServerError(
                     f"TTS server job {created['job_id']} returned unexpected segment key {key!r}"
                 )
             if key in seen_keys:
-                raise RuntimeError(
+                raise TTSServerError(
                     f"TTS server job {created['job_id']} returned duplicate segment key {key!r}"
                 )
             seen_keys.add(key)
@@ -652,7 +761,7 @@ def generate_moss_remote(
                 continue
             wav_url = remote_segment.get("wav_url")
             if not wav_url:
-                raise RuntimeError(
+                raise TTSServerError(
                     f"TTS server job {created['job_id']} marked {key} done without a wav_url"
                 )
             wav_path = OUT_DIR / f"{key}.wav"
@@ -663,16 +772,17 @@ def generate_moss_remote(
                 remote_segment.get("duration_seconds"),
             )
             downloaded_keys.add(key)
-            print(f"Downloaded {key}.wav (cached={remote_segment.get('cached')})")
+            # Progress line parsed by the video worker (one per segment).
+            print(f"Generating {label} segment {key} (downloaded, cached={remote_segment.get('cached')})")
 
         if state["status"] == "failed":
-            raise RuntimeError(
+            raise TTSServerError(
                 f"TTS server job {created['job_id']} failed: {state.get('error')}"
             )
         if state["status"] == "completed":
             missing = pending_keys - downloaded_keys
             if missing:
-                raise RuntimeError(
+                raise TTSServerError(
                     f"TTS server job {created['job_id']} completed without downloadable WAVs: "
                     f"{', '.join(sorted(missing))}"
                 )
@@ -681,10 +791,6 @@ def generate_moss_remote(
         if done != reported_done:
             print(f"TTS server progress: {done}/{len(pending)} segment(s) done")
             reported_done = done
-        if time.monotonic() > deadline:
-            raise RuntimeError(
-                f"TTS server job {created['job_id']} did not finish within {timeout_seconds:.0f}s"
-            )
         time.sleep(poll_seconds)
 
 
@@ -743,7 +849,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--engine",
-        choices=["kokoro", "chatterbox", "chatterbox-turbo", "openai", "moss", "moss-remote"],
+        choices=["kokoro", "chatterbox", "chatterbox-turbo", "openai", "moss", "moss-remote", "qwen3-remote"],
         default="chatterbox",
     )
     parser.add_argument("--kokoro-voice", default="af_bella")
@@ -797,9 +903,26 @@ def main() -> None:
         "--tts-server-timeout",
         type=float,
         default=float(os.getenv("VIDEO_API_TTS_SERVER_TIMEOUT", "3600")),
-        help="Max seconds to wait for the remote TTS batch job.",
+        help="Max seconds the TTS server may stay unreachable while a batch job runs "
+        "(a slow server that answers is always waited for).",
     )
     parser.add_argument("--tts-server-poll", type=float, default=2.0)
+    parser.add_argument(
+        "--qwen3-model",
+        default=os.getenv("VIDEO_API_QWEN3_TTS_MODEL", "Qwen/Qwen3-TTS-12Hz-1.7B-Base"),
+    )
+    parser.add_argument(
+        "--qwen3-model-revision",
+        default=os.getenv("VIDEO_API_QWEN3_TTS_MODEL_REVISION", ""),
+        help="Commit the TTS server must run (checked server-side, HTTP 409 otherwise).",
+    )
+    parser.add_argument("--qwen3-language", default=os.getenv("VIDEO_API_VOICE_LANGUAGE", "en"))
+    parser.add_argument(
+        "--qwen3-reference-audio", default=os.getenv("VIDEO_API_QWEN3_TTS_REFERENCE_AUDIO", "")
+    )
+    parser.add_argument(
+        "--qwen3-reference-text", default=os.getenv("VIDEO_API_QWEN3_TTS_REFERENCE_TEXT", "")
+    )
     parser.add_argument("--openai-base-url", default=os.getenv("OPENAI_BASE_URL", ""))
     parser.add_argument("--openai-api-key", default=os.getenv("OPENAI_API_KEY", ""))
     parser.add_argument(
@@ -843,6 +966,20 @@ def main() -> None:
             args.openai_tts_speed,
             args.force,
         )
+    elif args.engine == "qwen3-remote":
+        generate_qwen3_remote(
+            segments,
+            server_url=args.tts_server_url,
+            api_key=args.tts_server_api_key,
+            model_id=args.qwen3_model,
+            model_revision=args.qwen3_model_revision,
+            language=args.qwen3_language,
+            reference_audio=args.qwen3_reference_audio,
+            reference_text=args.qwen3_reference_text,
+            force=args.force,
+            timeout_seconds=args.tts_server_timeout,
+            poll_seconds=args.tts_server_poll,
+        )
     elif args.engine == "moss-remote":
         generate_moss_remote(
             segments,
@@ -876,4 +1013,9 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except TTSServerError as error:
+        traceback.print_exc()
+        print(f"{TTS_SERVER_ERROR_MARKER} {error}", file=sys.stderr, flush=True)
+        sys.exit(1)

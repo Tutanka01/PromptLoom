@@ -18,6 +18,7 @@ AUTH = {"Authorization": "Bearer test-key"}
 def client(tmp_path: Path):
     settings = Settings(
         api_keys=("test-key",),
+        engine="moss",
         fake_engine=True,
         data_dir=tmp_path / "data",
         model_id="OpenMOSS-Team/MOSS-TTS-v1.5",
@@ -196,6 +197,7 @@ def test_second_identical_batch_hits_the_cache(client: TestClient) -> None:
 def test_batching_preserves_anchor_and_completes(tmp_path: Path) -> None:
     settings = Settings(
         api_keys=("test-key",),
+        engine="moss",
         fake_engine=True,
         data_dir=tmp_path / "data",
         model_id="OpenMOSS-Team/MOSS-TTS-v1.5",

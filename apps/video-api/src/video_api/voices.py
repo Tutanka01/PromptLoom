@@ -15,6 +15,12 @@ The TTS *engine* stays a deployment choice (``VIDEO_API_VOICE_ENGINE``), but the
   languages, reference_text). Selecting one also pins the otherwise stochastic
   first-segment timbre (without a reference, MOSS samples a random timbre on
   the first segment and clones it for the rest of the job).
+- ``qwen3`` (``qwen3-remote``, the default engine) -> the same voice bank. The
+  Qwen3-TTS Base model clones the WAV *and* needs its exact transcript
+  (``reference_text``); without one the server falls back explicitly to
+  lower-quality speaker-embedding cloning. A job always uses a fixed voice:
+  the requested one, else ``VIDEO_API_QWEN3_TTS_VOICE`` (``narrator-{language}``
+  by default, the narrators shipped in apps/video-api/voice-bank), else it fails.
 - ``chatterbox`` -> single built-in timbre, nothing selectable.
 
 A requested voice is validated at request time (clean HTTP 422) and re-resolved
@@ -32,7 +38,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from video_api.config import Settings, apply_quality_profile
-from video_api.languages import normalize_language
+from video_api.languages import SUPPORTED_LANGUAGES, normalize_language
 
 logger = logging.getLogger(__name__)
 
@@ -45,12 +51,12 @@ class VoiceSelectionError(ValueError):
 class Voice:
     id: str
     label: str
-    engine: str  # canonical family: "kokoro" | "openai" | "moss"
+    engine: str  # canonical family: "kokoro" | "openai" | "moss" | "qwen3"
     # None = works for every language the API accepts (voice cloning / true
     # multilingual voices). Otherwise the normalized language codes it supports.
     languages: tuple[str, ...] | None
     description: str = ""
-    # moss bank voices only: absolute path of the reference WAV (and optional
+    # bank voices (moss, qwen3) only: absolute path of the reference WAV (and
     # transcript) forwarded to the local engine or uploaded to the GPU server.
     reference_audio: str = ""
     reference_text: str = ""
@@ -88,6 +94,8 @@ def voice_family(engine: str) -> str:
         return "kokoro"
     if normalized in {"moss", "moss-tts", "moss_tts", "moss-remote", "moss_remote", "remote-moss"}:
         return "moss"
+    if normalized in {"qwen3-remote", "qwen3_remote", "remote-qwen3"}:
+        return "qwen3"
     if normalized in {"openai", "openai-compatible", "openai_compatible"}:
         return "openai"
     return normalized
@@ -170,6 +178,8 @@ def voices_for_family(settings: Settings, family: str) -> tuple[Voice, ...]:
         return openai_voices(settings)
     if family == "moss":
         return moss_voices(settings)
+    if family == "qwen3":
+        return tuple(dataclasses.replace(voice, engine="qwen3") for voice in moss_voices(settings))
     return ()
 
 
@@ -181,6 +191,11 @@ def _default_voice_id(settings: Settings, family: str) -> str:
     if family == "moss" and settings.moss_tts_reference_audio.strip():
         return Path(settings.moss_tts_reference_audio).stem
     return ""
+
+
+def qwen3_default_voice_id(settings: Settings, language: str) -> str:
+    """VIDEO_API_QWEN3_TTS_VOICE with "{language}" set to the job language."""
+    return settings.qwen3_tts_voice.strip().replace("{language}", normalize_language(language))
 
 
 def resolve_voice(
@@ -200,7 +215,7 @@ def resolve_voice(
         raise VoiceSelectionError(
             f"aucune voix disponible pour le moteur '{family}'"
             + (" (banque de voix vide — déposez un WAV de référence dans "
-               f"{settings.voice_bank_dir})" if family == "moss" else "")
+               f"{settings.voice_bank_dir})" if family in {"moss", "qwen3"} else "")
         )
     voice = next((item for item in candidates if item.id == voice_id), None)
     if voice is None:
@@ -234,6 +249,12 @@ def apply_voice_settings(settings: Settings, voice: Voice) -> Settings:
             moss_tts_reference_audio=voice.reference_audio,
             moss_tts_reference_text=voice.reference_text,
         )
+    if voice.engine == "qwen3":
+        return dataclasses.replace(
+            settings,
+            qwen3_tts_reference_audio=voice.reference_audio,
+            qwen3_tts_reference_text=voice.reference_text,
+        )
     raise VoiceSelectionError(f"moteur vocal sans voix applicable: {voice.engine!r}")
 
 
@@ -245,18 +266,29 @@ def apply_job_voice(settings: Settings, voice_id: str | None) -> Settings:
     Without one: keep the configured defaults, except the one genuinely broken
     case — Kokoro speaking a language its configured default voice does not
     cover (e.g. af_bella on a French job) — where the first catalog voice of
-    that language is promoted instead.
+    that language is promoted instead. Qwen3 has no voice of its own: without
+    a requested voice it uses VIDEO_API_QWEN3_TTS_VOICE for the job language,
+    and fails clearly when that is unset or missing from the bank.
     """
     family = voice_family(settings.voice_engine)
+    if family == "qwen3" and not voice_id:
+        voice_id = qwen3_default_voice_id(settings, settings.voice_language)
+        if not voice_id:
+            raise VoiceSelectionError(
+                "aucune voix pour le moteur 'qwen3': passez 'voice' dans la requête ou "
+                "définissez VIDEO_API_QWEN3_TTS_VOICE (id de la banque de voix, "
+                "'{language}' = langue du job)"
+            )
     if voice_id:
         candidates = voices_for_family(settings, family)
         voice = next((item for item in candidates if item.id == voice_id), None)
         if voice is None:
             raise VoiceSelectionError(
-                f"la voix {voice_id!r} demandée à la création n'est plus disponible "
-                f"pour le moteur '{family}'"
+                f"la voix {voice_id!r} (demandée, ou par défaut pour qwen3 via "
+                f"VIDEO_API_QWEN3_TTS_VOICE) n'est pas disponible pour le moteur "
+                f"'{family}' (banque de voix: {settings.voice_bank_dir})"
             )
-        if family == "moss" and not Path(voice.reference_audio).is_file():
+        if family in {"moss", "qwen3"} and not Path(voice.reference_audio).is_file():
             raise VoiceSelectionError(
                 f"le WAV de référence de la voix {voice_id!r} est introuvable: {voice.reference_audio}"
             )
@@ -290,7 +322,9 @@ def voices_payload(settings: Settings) -> dict:
             families.append(family)
     voices = []
     for family in families:
-        default_id = _default_voice_id(settings, family)
+        default_ids = {_default_voice_id(settings, family)}
+        if family == "qwen3":  # one default per language (narrator-{language})
+            default_ids = {qwen3_default_voice_id(settings, code) for code in SUPPORTED_LANGUAGES}
         for voice in voices_for_family(settings, family):
             voices.append(
                 {
@@ -299,7 +333,7 @@ def voices_payload(settings: Settings) -> dict:
                     "engine": voice.engine,
                     "languages": list(voice.languages) if voice.languages is not None else None,
                     "description": voice.description,
-                    "is_default": voice.id == default_id,
+                    "is_default": voice.id in default_ids,
                 }
             )
     return {

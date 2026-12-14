@@ -1,12 +1,21 @@
 services:
   tts:
-    build: .
+    build:
+      context: .
+      args:
+        # The image installs only this engine's dependencies: changing
+        # TTS_SERVER_ENGINE needs a rebuild (docker compose up -d --build).
+        TTS_SERVER_ENGINE: ${TTS_SERVER_ENGINE:-qwen3}
     env_file:
       - path: .env
         required: false
     environment:
-      TTS_SERVER_MODEL: ${TTS_SERVER_MODEL:-OpenMOSS-Team/MOSS-TTS-v1.5}
-      TTS_SERVER_MODEL_REVISION: ${TTS_SERVER_MODEL_REVISION:-cdd3b911b1585e3f2dbc7775ef10f9926f58850a}
+      # qwen3 (default, Qwen3-TTS 1.7B Base) or moss (MOSS-TTS-v1.5).
+      TTS_SERVER_ENGINE: ${TTS_SERVER_ENGINE:-qwen3}
+      # Empty = the engine's pinned default repo and commit (config.py).
+      TTS_SERVER_MODEL: ${TTS_SERVER_MODEL:-}
+      TTS_SERVER_MODEL_REVISION: ${TTS_SERVER_MODEL_REVISION:-}
+      # MOSS only.
       TTS_SERVER_CODEC_MODEL: ${TTS_SERVER_CODEC_MODEL:-OpenMOSS-Team/MOSS-Audio-Tokenizer}
       TTS_SERVER_CODEC_REVISION: ${TTS_SERVER_CODEC_REVISION:-3cd226ba2947efa357ef453bcad111b6eafba782}
       # Set to the immutable sha256 digest used by the deployment. If omitted,
@@ -27,19 +36,16 @@ services:
       # Single volume: HF model cache (/data/hf-cache), job artifacts
       # (/data/jobs) and the content-addressed WAV cache (/data/cache).
       - tts_data:/data
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              count: all
-              capabilities: [gpu]
+    # No GPU reservation here, so the same service also starts on a machine
+    # without an NVIDIA runtime (CPU fallback). On a GPU host add
+    # compose.gpu.yaml, e.g. COMPOSE_FILE=compose.yaml:compose.gpu.yaml in .env.
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://localhost:8100/healthz"]
       interval: 30s
       timeout: 5s
       retries: 10
-      # First boot downloads the ~16 GB checkpoint, then loads it into VRAM.
+      # The model loads lazily on the first synthesis (first time: download,
+      # ~4.5 GB Qwen3 / ~16 GB MOSS); /healthz keeps answering meanwhile.
       start_period: 30m
     restart: unless-stopped
 
@@ -53,6 +59,7 @@ services:
     volumes:
       - ./src:/app/src:ro
       - ./tests:/app/tests:ro
+      - ./scripts:/app/scripts:ro
     profiles:
       - test
 

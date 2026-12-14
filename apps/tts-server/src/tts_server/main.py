@@ -1,9 +1,10 @@
 """FastAPI app: batch TTS jobs, sync synthesis, downloads, health.
 
-One container = one lazily-loaded model: the weights are freed from VRAM after
-an idle grace period (``TTS_SERVER_MODEL_IDLE_SECONDS``) and loaded again on
-the next cache miss. The API is consumed by the video-api worker
-(``generate_voice_en.py --engine moss-remote``) over a trusted LAN/VPN,
+One container = one engine (``TTS_SERVER_ENGINE``: qwen3 by default, or moss)
+= one lazily-loaded model: the weights are freed from VRAM after an idle grace
+period (``TTS_SERVER_MODEL_IDLE_SECONDS``) and loaded again on the next cache
+miss. The API is consumed by the video-api worker (``generate_voice_en.py
+--engine qwen3-remote`` or ``moss-remote``) over a trusted LAN/VPN,
 authenticated with ``Authorization: Bearer <key>`` (or ``X-API-Key``).
 """
 from __future__ import annotations
@@ -21,7 +22,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from tts_server import __version__
 from tts_server.cache import AudioCache
 from tts_server.config import Settings, get_settings
-from tts_server.engine import EngineNotReady, create_engine, moss_language_name
+from tts_server.engine import EngineNotReady, create_engine
 from tts_server.jobs import JobStore
 from tts_server.schemas import BatchRequest, JobCreated, SyncRequest
 
@@ -52,7 +53,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         yield
         jobs.stop()
 
-    app = FastAPI(title="MOSS TTS Server", version=__version__, lifespan=lifespan)
+    app = FastAPI(title="PromptLoom TTS Server", version=__version__, lifespan=lifespan)
     app.state.settings = settings
     app.state.engine = engine
     app.state.jobs = jobs
@@ -70,7 +71,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     def _validate_language(language: str) -> None:
         try:
-            moss_language_name(language)
+            engine.language_name(language)
         except ValueError as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
 
@@ -78,7 +79,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if requested and requested != settings.model_id:
             raise HTTPException(
                 status_code=409,
-                detail=f"this server runs {settings.model_id!r}, not {requested!r}",
+                detail=(
+                    f"this server runs {settings.model_id!r} (TTS_SERVER_ENGINE="
+                    f"{settings.engine}), not {requested!r}"
+                ),
             )
         if requested_revision and requested_revision.lower() != settings.model_revision.lower():
             raise HTTPException(
@@ -86,6 +90,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 detail=(
                     f"this server runs model revision {settings.model_revision!r}, "
                     f"not {requested_revision!r}"
+                ),
+            )
+
+    def _require_reference(reference: bytes | None) -> None:
+        if engine.requires_reference and reference is None:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"the {engine.name} engine clones a voice: reference_audio_b64 (a voice "
+                    "clip) is required, with its exact transcript in reference_text"
                 ),
             )
 
@@ -146,11 +160,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     detail=f"segment {segment.key!r} exceeds {settings.max_text_chars} characters",
                 )
         reference = _decode_reference(body.reference_audio_b64)
+        _require_reference(reference)
         job = jobs.create(
             language=body.language,
             consistent_voice=body.consistent_voice,
             segments=[(segment.key, segment.text) for segment in body.segments],
             reference_bytes=reference,
+            reference_text=body.reference_text or "",
         )
         return JobCreated(job_id=job.id, status=job.status, status_url=f"/v1/jobs/{job.id}")
 
@@ -194,6 +210,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 status_code=413, detail=f"text exceeds {settings.max_text_chars} characters"
             )
         reference = _decode_reference(body.reference_audio_b64)
+        _require_reference(reference)
+        reference_text = body.reference_text or ""
         with tempfile.TemporaryDirectory(prefix="tts-sync-") as tmp_dir:
             reference_path: Path | None = None
             if reference:
@@ -214,6 +232,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 language=body.language,
                 text=body.text,
                 reference_hash=cache.file_hash(reference_path),
+                reference_text=reference_text if engine.requires_reference else None,
             )
             cached = cache.lookup(fingerprint)
             if cached is not None:
@@ -223,7 +242,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     headers={"X-Synthesis-Profile-ID": profile_id},
                 )
             out_path = Path(tmp_dir) / "out.wav"
-            engine.synthesize(body.text, body.language, reference_path, out_path)
+            engine.synthesize(body.text, body.language, reference_path, out_path, reference_text)
             cache.store(fingerprint, out_path)
             return Response(
                 content=out_path.read_bytes(),

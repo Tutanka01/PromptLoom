@@ -369,7 +369,9 @@ class Settings:
         default_factory=lambda: int(os.getenv("VIDEO_API_VISION_MAX_TOKENS", "1500"))
     )
 
-    voice_engine: str = field(default_factory=lambda: os.getenv("VIDEO_API_VOICE_ENGINE", "chatterbox"))
+    # Default: Qwen3-TTS on the speech server (apps/tts-server, the `tts`
+    # service of the root compose stack). The draft profile still forces Kokoro.
+    voice_engine: str = field(default_factory=lambda: os.getenv("VIDEO_API_VOICE_ENGINE", "qwen3-remote"))
     # Language for the local TTS (currently only consumed by the kokoro engine, which
     # maps en->lang_code "a", fr->lang_code "f"). Chatterbox ignores it (English model).
     voice_language: str = field(default_factory=lambda: os.getenv("VIDEO_API_VOICE_LANGUAGE", "en"))
@@ -381,10 +383,13 @@ class Settings:
             "VIDEO_API_VOICE_COMMAND",
             "uv run --python 3.11 --with chatterbox-tts python generate_voice_en.py "
             "--engine chatterbox --exaggeration 0.45 --cfg-weight 0.55 "
-            "--temperature 0.55 --tail-padding 0.45",
+            "--temperature 0.55 --tail-padding 0.9",
         )
     )
-    voice_tail_padding: float = field(default_factory=lambda: float(os.getenv("VIDEO_API_VOICE_TAIL_PADDING", "0.45")))
+    # Silence appended after each scene's narration (seconds). It is part of the
+    # scene's duration, so the visual holds its complete state while the voice
+    # breathes before the next idea; 0.45 left scenes running into each other.
+    voice_tail_padding: float = field(default_factory=lambda: float(os.getenv("VIDEO_API_VOICE_TAIL_PADDING", "0.9")))
     # Voice bank for the MOSS engines: a directory of reference WAVs (plus an
     # optional <id>.json sidecar) exposed as selectable voices by GET /v1/voices.
     # Must be readable by both the API (listing) and the worker (synthesis) —
@@ -406,13 +411,36 @@ class Settings:
     moss_tts_device: str = field(default_factory=lambda: os.getenv("VIDEO_API_MOSS_TTS_DEVICE", "auto"))
     moss_tts_dtype: str = field(default_factory=lambda: os.getenv("VIDEO_API_MOSS_TTS_DTYPE", "auto"))
     moss_tts_command: str = field(default_factory=lambda: os.getenv("VIDEO_API_MOSS_TTS_COMMAND", ""))
-    # Remote GPU TTS server (apps/tts-server), used when VIDEO_API_VOICE_ENGINE=
-    # moss-remote: the worker uploads segment texts and downloads WAVs instead
-    # of loading the MOSS checkpoint locally.
-    tts_server_url: str = field(default_factory=lambda: os.getenv("VIDEO_API_TTS_SERVER_URL", ""))
+    # Qwen3-TTS through the speech server (VIDEO_API_VOICE_ENGINE=qwen3-remote).
+    # The Base model clones a voice-bank entry (WAV + exact reference_text).
+    # Model and commit are sent with every batch; the server refuses (HTTP 409)
+    # to synthesize with anything else, so the audio cache can trust them.
+    qwen3_tts_model: str = field(
+        default_factory=lambda: os.getenv("VIDEO_API_QWEN3_TTS_MODEL", "Qwen/Qwen3-TTS-12Hz-1.7B-Base")
+    )
+    qwen3_tts_model_revision: str = field(
+        default_factory=lambda: os.getenv(
+            "VIDEO_API_QWEN3_TTS_MODEL_REVISION", "fd4b254389122332181a7c3db7f27e918eec64e3"
+        )
+    )
+    # Voice-bank id used when a request names no voice. "{language}" is replaced
+    # by the job language, so the shipped narrator-<code> voices give every
+    # Qwen3 language its own native default. A plain id = one voice for all.
+    qwen3_tts_voice: str = field(
+        default_factory=lambda: os.getenv("VIDEO_API_QWEN3_TTS_VOICE", "narrator-{language}")
+    )
+    # Resolved per job from the voice bank (apply_job_voice), never from env.
+    qwen3_tts_reference_audio: str = ""
+    qwen3_tts_reference_text: str = ""
+    # Speech server (apps/tts-server) used by qwen3-remote and moss-remote: the
+    # worker uploads segment texts and downloads WAVs. Default: the `tts`
+    # service of the root compose stack; point it at a GPU host to offload.
+    tts_server_url: str = field(default_factory=lambda: os.getenv("VIDEO_API_TTS_SERVER_URL", "http://tts:8100"))
     tts_server_api_key: str = field(
         default_factory=lambda: os.getenv("VIDEO_API_TTS_SERVER_API_KEY", "")
     )
+    # Seconds the speech server may stay unreachable mid-job. A slow server that
+    # answers is always waited for (command_timeout_seconds bounds the step).
     tts_server_timeout_seconds: int = field(
         default_factory=lambda: int(os.getenv("VIDEO_API_TTS_SERVER_TIMEOUT", "3600"))
     )
@@ -424,19 +452,22 @@ class Settings:
     )
     openai_tts_format: str = field(default_factory=lambda: os.getenv("VIDEO_API_OPENAI_TTS_FORMAT", "wav"))
     openai_tts_speed: float = field(default_factory=lambda: float(os.getenv("VIDEO_API_OPENAI_TTS_SPEED", "1.0")))
+    # 8 h: Qwen3-TTS on a Mac CPU measured RTF ~18-20, so a 12-min narration
+    # (one voice command) takes ~4 h; 2x margin.
     command_timeout_seconds: int = field(
-        default_factory=lambda: int(os.getenv("VIDEO_API_COMMAND_TIMEOUT_SECONDS", "14400"))
+        default_factory=lambda: int(os.getenv("VIDEO_API_COMMAND_TIMEOUT_SECONDS", "28800"))
     )
     # Hard ceiling for one whole job (Celery soft/hard time limits). A job that
     # exceeds it raises SoftTimeLimitExceeded inside the pipeline (clean failure
-    # in DB) and is killed 5 minutes later if it ignores that. Chatterbox on CPU
-    # is slow, so the default stays generous; lower it on faster setups.
+    # in DB) and is killed 5 minutes later if it ignores that. 10 h: CPU voice
+    # (~4 h measured for a 12-min Qwen3 narration on a Mac) plus render and LLM;
+    # lower it on GPU setups.
     task_time_limit_seconds: int = field(
-        default_factory=lambda: int(os.getenv("VIDEO_API_TASK_TIME_LIMIT_SECONDS", "10800"))
+        default_factory=lambda: int(os.getenv("VIDEO_API_TASK_TIME_LIMIT_SECONDS", "36000"))
     )
     # A job whose DB row stopped moving for this long (worker killed mid-job,
     # OOM, host reboot) is marked failed by the API at startup so it never sits
-    # in "running" forever.
+    # in "running" forever. Floor: see stale_job_reap_hours.
     stale_job_hours: float = field(
         default_factory=lambda: float(os.getenv("VIDEO_API_STALE_JOB_HOURS", "6"))
     )
@@ -464,6 +495,18 @@ class Settings:
     gc_interval_hours: float = field(
         default_factory=lambda: max(0.0, float(os.getenv("VIDEO_API_GC_INTERVAL_HOURS", "6")))
     )
+
+    @property
+    def stale_job_reap_hours(self) -> float:
+        """Age at which the startup reaper fails a job that stopped moving.
+
+        Never below two Celery hard limits (soft + 300 s, see celery_app): a job
+        may sit unchanged for a whole limit while it runs or while it waits
+        behind the running job, and a batch secondary waits for a master that
+        may itself have waited that long."""
+        # shortcut: a job with two or more jobs queued ahead of it (concurrency 1)
+        # can still be reaped; count the active jobs ahead if that bites.
+        return max(self.stale_job_hours, 2 * (self.task_time_limit_seconds + 300) / 3600)
 
 
 @lru_cache

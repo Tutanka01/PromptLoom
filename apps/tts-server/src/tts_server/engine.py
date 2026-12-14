@@ -1,8 +1,15 @@
-"""MOSS-TTS engine: the ~8B checkpoint is loaded lazily on first use and
-unloaded again after an idle grace period, so the GPU server does not keep
-16-18 GB of VRAM allocated around the clock. GPU access is serialized by a lock.
+"""Speech engines of the GPU server: Qwen3-TTS (default) and MOSS-TTS.
 
-The synthesis logic mirrors the reference implementation in
+``TTS_SERVER_ENGINE`` picks one engine per container. Both share the same
+lifecycle: the checkpoint is loaded lazily on first use and unloaded again
+after an idle grace period, so the GPU server does not keep VRAM allocated
+around the clock. GPU access is serialized by a lock.
+
+Qwen3-TTS Base clones a voice from a fixed reference clip plus its exact
+transcript (``qwen_tts`` package, ICL mode); without a transcript it falls back
+explicitly to speaker-embedding-only cloning (``x_vector_only_mode``).
+
+The MOSS synthesis logic mirrors the reference implementation in
 ``videos/linux-fondamentaux/002-c-est-quoi-un-syscall/generate_voice_en.py``
 (device/dtype/attention selection, language names, reference-audio cloning) so
 the remote voice sounds exactly like the local ``moss`` engine. The synthesis
@@ -17,6 +24,7 @@ import copy
 import hashlib
 import importlib.metadata
 import importlib.util
+import json
 import logging
 import platform
 import re
@@ -75,7 +83,37 @@ def moss_language_name(language: str) -> str:
     return MOSS_LANGUAGE_NAMES[code]
 
 
-# MOSS-TTS-v1.5 emits audio codes at ~12.5 tokens per second of speech.
+# Qwen3-TTS-12Hz-*-Base languages, from the model card and the pinned
+# config.json (talker_config.codec_language_id). Arabic is NOT among them:
+# MOSS-TTS (TTS_SERVER_ENGINE=moss) covers it.
+QWEN3_LANGUAGE_NAMES = {
+    "zh": "Chinese",
+    "en": "English",
+    "ja": "Japanese",
+    "ko": "Korean",
+    "de": "German",
+    "fr": "French",
+    "ru": "Russian",
+    "pt": "Portuguese",
+    "es": "Spanish",
+    "it": "Italian",
+}
+
+
+def qwen3_language_name(language: str) -> str:
+    language = (language or "").strip()
+    code = language.lower().replace("_", "-").split("-", 1)[0]
+    if code not in QWEN3_LANGUAGE_NAMES:
+        supported = ", ".join(sorted(QWEN3_LANGUAGE_NAMES))
+        raise ValueError(
+            f"Qwen3-TTS does not support language {language!r}. Supported codes: {supported}. "
+            "MOSS-TTS speaks it: run the speech server with TTS_SERVER_ENGINE=moss."
+        )
+    return QWEN3_LANGUAGE_NAMES[code]
+
+
+# Both MOSS-TTS-v1.5 and the Qwen3 12 Hz tokenizer emit ~12.5 audio tokens per
+# second of speech.
 AUDIO_TOKENS_PER_SECOND = 12.5
 # Deliberately LOW chars/second and a headroom factor so the token budget always
 # over-covers a legitimate segment (slow speech, and CJK packs more audio per
@@ -95,6 +133,20 @@ MOSS_GENERATION_PARAMETERS = {
     "audio_top_k": 25,
     "audio_repetition_penalty": 1.0,
 }
+# Pinned explicitly (same values as the checkpoint's generation_config.json) so
+# the cache profile covers them and a checkpoint edit cannot drift silently.
+QWEN3_GENERATION_PARAMETERS = {
+    "do_sample": True,
+    "temperature": 0.9,
+    "top_k": 50,
+    "top_p": 1.0,
+    "repetition_penalty": 1.05,
+    "subtalker_dosample": True,
+    "subtalker_temperature": 0.9,
+    "subtalker_top_k": 50,
+    "subtalker_top_p": 1.0,
+}
+_WEIGHT_PATTERNS = ["*.safetensors", "*.bin", "*.pt", "*.pth", "*.onnx"]
 _COMMIT_REVISION_RE = re.compile(r"^[0-9a-f]{40}$")
 _OCI_DIGEST_RE = re.compile(r"(?:^|@)(sha256:[0-9a-f]{64})$")
 
@@ -148,8 +200,29 @@ class EngineNotReady(RuntimeError):
     pass
 
 
+def _gpu_details() -> dict:
+    """Best-effort GPU/VRAM details for /healthz."""
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            free, total = torch.cuda.mem_get_info()
+            return {
+                "gpu": torch.cuda.get_device_name(0),
+                "vram_free_gb": round(free / 1024**3, 1),
+                "vram_total_gb": round(total / 1024**3, 1),
+            }
+    except Exception:  # noqa: BLE001 - health info is best-effort
+        pass
+    return {}
+
+
 class BaseEngine:
     name = "base"
+    # True: every request must upload its voice reference (no chaining on a
+    # generated segment) and the reference transcript is a synthesis input,
+    # hence part of the cache key.
+    requires_reference = False
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
@@ -375,10 +448,21 @@ class BaseEngine:
                 logger.exception("engine.unload.error")
 
     # -- synthesis -----------------------------------------------------------
-    def synthesize(self, text: str, language: str, reference: Path | None, out_path: Path) -> None:
+    def language_name(self, language: str) -> str:
+        """Model-facing language name; ValueError for an unsupported code."""
+        return moss_language_name(language)
+
+    def synthesize(
+        self,
+        text: str,
+        language: str,
+        reference: Path | None,
+        out_path: Path,
+        reference_text: str = "",
+    ) -> None:
         self.ensure_ready()
         with self._lock:
-            self._synthesize(text, language, reference, out_path)
+            self._synthesize(text, language, reference, out_path, reference_text)
             self._note_activity()
 
     def synthesize_batch(
@@ -387,6 +471,7 @@ class BaseEngine:
         language: str,
         reference: Path | None,
         out_paths: list[Path],
+        reference_text: str = "",
     ) -> None:
         """Generate several segments that share one reference in a single pass.
 
@@ -399,10 +484,17 @@ class BaseEngine:
             raise ValueError("texts and out_paths must have the same length")
         self.ensure_ready()
         with self._lock:
-            self._synthesize_batch(texts, language, reference, out_paths)
+            self._synthesize_batch(texts, language, reference, out_paths, reference_text)
             self._note_activity()
 
-    def _synthesize(self, text: str, language: str, reference: Path | None, out_path: Path) -> None:
+    def _synthesize(
+        self,
+        text: str,
+        language: str,
+        reference: Path | None,
+        out_path: Path,
+        reference_text: str = "",
+    ) -> None:
         raise NotImplementedError
 
     def _synthesize_batch(
@@ -411,9 +503,10 @@ class BaseEngine:
         language: str,
         reference: Path | None,
         out_paths: list[Path],
+        reference_text: str = "",
     ) -> None:
         for text, out_path in zip(texts, out_paths):
-            self._synthesize(text, language, reference, out_path)
+            self._synthesize(text, language, reference, out_path, reference_text)
 
     def info(self) -> dict:
         return {
@@ -507,6 +600,14 @@ class MossEngine(BaseEngine):
                 self.settings.codec_revision,
                 "TTS_SERVER_CODEC_REVISION",
             )
+            transformers_version = _package_version("transformers")
+            if transformers_version and int(transformers_version.split(".")[0]) < 5:
+                # The pinned remote code imports transformers 5 APIs.
+                raise RuntimeError(
+                    f"MOSS-TTS needs transformers>=5, this image has {transformers_version} "
+                    "(built for qwen3). Rebuild it: TTS_SERVER_ENGINE=moss in .env, then "
+                    "docker compose up -d --build"
+                )
             import torch
             from huggingface_hub import snapshot_download
             from transformers import AutoProcessor
@@ -628,7 +729,15 @@ class MossEngine(BaseEngine):
             },
         }
 
-    def _synthesize(self, text: str, language: str, reference: Path | None, out_path: Path) -> None:
+    # reference_text is ignored: the native MOSS generator does not consume it.
+    def _synthesize(
+        self,
+        text: str,
+        language: str,
+        reference: Path | None,
+        out_path: Path,
+        reference_text: str = "",
+    ) -> None:
         self._run([text], language, reference, [out_path])
 
     def _synthesize_batch(
@@ -637,6 +746,7 @@ class MossEngine(BaseEngine):
         language: str,
         reference: Path | None,
         out_paths: list[Path],
+        reference_text: str = "",
     ) -> None:
         self._run(texts, language, reference, out_paths)
 
@@ -705,16 +815,264 @@ class MossEngine(BaseEngine):
                 "attention": self._attention,
             }
         )
-        try:
-            import torch
+        data.update(_gpu_details())
+        return data
 
-            if torch.cuda.is_available():
-                free, total = torch.cuda.mem_get_info()
-                data["gpu"] = torch.cuda.get_device_name(0)
-                data["vram_free_gb"] = round(free / 1024**3, 1)
-                data["vram_total_gb"] = round(total / 1024**3, 1)
-        except Exception:  # noqa: BLE001 - health info is best-effort
-            pass
+
+class Qwen3Engine(BaseEngine):
+    """Qwen3-TTS Base (voice cloning) through the official ``qwen_tts`` package.
+
+    Every segment clones the job's uploaded reference clip. With its exact
+    transcript the model runs in ICL mode (best quality); without one it uses
+    the explicit, lower-quality ``x_vector_only_mode`` fallback and logs it.
+    """
+
+    name = "qwen3"
+    requires_reference = True
+
+    def __init__(self, settings: Settings) -> None:
+        super().__init__(settings)
+        self._model = None
+        self._device: str | None = None
+        self._dtype = None
+        self._dtype_name: str | None = None
+        self._attention: str | None = None
+        self._sample_rate: int | None = None
+        self._init_lock = threading.Lock()
+
+    def language_name(self, language: str) -> str:
+        return qwen3_language_name(language)
+
+    def _initialize(self) -> None:
+        """Pin the revision and resolve device/dtype/attention/sample rate from
+        a weight-free snapshot, so the CAS cache works while VRAM stays free."""
+        with self._init_lock:
+            if self._device is not None:
+                return
+            revision = _pinned_commit(self.settings.model_revision, "TTS_SERVER_MODEL_REVISION")
+            from huggingface_hub import snapshot_download
+
+            # auto: CUDA when available, else CPU; bf16 on both (the checkpoint
+            # dtype; fp32 on CPU would double the ~4 GB footprint).
+            device = _select_torch_device(self.settings.device)
+            dtype = _select_moss_dtype(self.settings.dtype, device)
+            attn_implementation = _resolve_attn_implementation(device, dtype)
+            if attn_implementation == "eager":  # Qwen3 supports PyTorch SDPA on CPU too
+                attn_implementation = "sdpa"
+            if device != "cuda":
+                logger.warning(
+                    "engine.no_cuda device=%s: Qwen3-TTS runs on the CPU, expect synthesis "
+                    "slower than real time. Use the GPU override on an NVIDIA host.",
+                    device,
+                )
+            config_dir = Path(
+                snapshot_download(
+                    repo_id=self.settings.model_id,
+                    revision=revision,
+                    ignore_patterns=_WEIGHT_PATTERNS,
+                )
+            )
+            config = json.loads((config_dir / "config.json").read_text(encoding="utf-8"))
+            if config.get("tts_model_type") != "base":
+                raise ValueError(
+                    f"TTS_SERVER_MODEL={self.settings.model_id!r} is not a Qwen3-TTS Base "
+                    f"(voice cloning) checkpoint (tts_model_type={config.get('tts_model_type')!r}). "
+                    "Use a *-Base repo, or TTS_SERVER_ENGINE=moss for MOSS-TTS."
+                )
+            tokenizer_config = json.loads(
+                (config_dir / "speech_tokenizer" / "config.json").read_text(encoding="utf-8")
+            )
+            try:
+                import qwen_tts  # noqa: F401 - fail at boot, not at the first synthesis
+            except ImportError as error:
+                raise RuntimeError(
+                    "qwen-tts is not installed: this image was built for moss. Rebuild it: "
+                    "TTS_SERVER_ENGINE=qwen3 in .env, then docker compose up -d --build"
+                ) from error
+            logger.info(
+                "engine.probe model=%s device=%s dtype=%s attn=%s",
+                self.settings.model_id,
+                device,
+                dtype,
+                attn_implementation,
+            )
+            self._dtype = dtype
+            self._dtype_name = str(dtype)
+            self._attention = attn_implementation
+            self._sample_rate = int(tokenizer_config["output_sample_rate"])
+            self._device = device
+
+    def _load(self) -> None:
+        if self._device is None:
+            self._initialize()
+            self._synthesis_profile = self._build_synthesis_profile()
+        from huggingface_hub import snapshot_download
+        from qwen_tts import Qwen3TTSModel
+
+        # A local pinned snapshot: the wrapper's processor and speech tokenizer
+        # loads ignore `revision`, a local path keeps all of them on the commit.
+        logger.info(
+            "engine.download model=%s@%s: ~4.5 GB on first use, then reused from the "
+            "HF cache volume (progress bars follow)",
+            self.settings.model_id,
+            self._model_revision,
+        )
+        snapshot = snapshot_download(repo_id=self.settings.model_id, revision=self._model_revision)
+        logger.info(
+            "engine.load.start model=%s device=%s dtype=%s attn=%s",
+            self.settings.model_id,
+            self._device,
+            self._dtype,
+            self._attention,
+        )
+        self._model = Qwen3TTSModel.from_pretrained(
+            snapshot,
+            device_map="cuda:0" if self._device == "cuda" else self._device,
+            dtype=self._dtype,
+            attn_implementation=self._attention,
+        )
+        logger.info(
+            "engine.loaded engine=qwen3 model=%s@%s device=%s dtype=%s attn=%s",
+            self.settings.model_id,
+            self._model_revision,
+            self._device,
+            self._dtype_name,
+            self._attention,
+        )
+
+    def _unload(self) -> None:
+        import gc
+
+        import torch
+
+        self._model = None
+        gc.collect()
+        if self._device == "cuda":
+            torch.cuda.empty_cache()
+
+    def _build_synthesis_profile(self) -> dict:
+        profile = super()._build_synthesis_profile()
+        # No external codec: the speech tokenizer ships in the pinned repo.
+        profile["model"] = {
+            "repo": self.settings.model_id,
+            "revision": self._model_revision,
+            "speech_tokenizer": f"{self.settings.model_id}/speech_tokenizer@{self._model_revision}",
+        }
+        profile["runtime"]["qwen_tts"] = _package_version("qwen-tts")
+        return profile
+
+    def _profile_details(self) -> dict:
+        return {
+            "engine": self.name,
+            "device": self._device,
+            "dtype": self._dtype_name,
+            "attention": self._attention,
+            "generation": {
+                "method": "generate_voice_clone-v1",
+                "sampling": dict(QWEN3_GENERATION_PARAMETERS),
+                "batching": {
+                    "configured_batch_size": max(1, self.settings.batch_size),
+                    "policy": "ordered-same-reference-v1",
+                    "token_budget": "maximum-estimate-in-batch-v1",
+                },
+                "max_new_tokens_policy": {
+                    "ceiling": self.settings.max_new_tokens,
+                    "audio_tokens_per_second": AUDIO_TOKENS_PER_SECOND,
+                    "minimum_chars_per_second": _MIN_CHARS_PER_SECOND,
+                    "headroom": _TOKEN_HEADROOM,
+                    "floor": _MIN_NEW_TOKENS,
+                },
+            },
+            "audio_format": {
+                "container": "wav",
+                "codec": "pcm_s16le",
+                "sample_rate": self._sample_rate,
+                "channels": 1,
+            },
+        }
+
+    def _synthesize(
+        self,
+        text: str,
+        language: str,
+        reference: Path | None,
+        out_path: Path,
+        reference_text: str = "",
+    ) -> None:
+        self._run([text], language, reference, [out_path], reference_text)
+
+    def _synthesize_batch(
+        self,
+        texts: list[str],
+        language: str,
+        reference: Path | None,
+        out_paths: list[Path],
+        reference_text: str = "",
+    ) -> None:
+        self._run(texts, language, reference, out_paths, reference_text)
+
+    def _run(
+        self,
+        texts: list[str],
+        language: str,
+        reference: Path | None,
+        out_paths: list[Path],
+        reference_text: str,
+    ) -> None:
+        import soundfile as sf
+
+        if reference is None:
+            raise RuntimeError("Qwen3-TTS Base needs a voice reference clip for every segment.")
+        language_name = qwen3_language_name(language)
+        reference_text = (reference_text or "").strip()
+        if not reference_text:
+            logger.warning(
+                "engine.qwen3.x_vector_only reference=%s: no reference_text, cloning from the "
+                "speaker embedding only (lower quality); add the clip's exact transcript",
+                reference.name,
+            )
+        max_new = max(estimate_new_tokens(text, self.settings.max_new_tokens) for text in texts)
+        wavs, sample_rate = self._model.generate_voice_clone(
+            text=list(texts),
+            language=language_name,
+            ref_audio=str(reference),
+            ref_text=reference_text or None,
+            x_vector_only_mode=not reference_text,
+            max_new_tokens=max_new,
+            **QWEN3_GENERATION_PARAMETERS,
+        )
+        if len(wavs) != len(out_paths):
+            raise RuntimeError(f"Qwen3-TTS returned {len(wavs)} waveforms for {len(out_paths)} segments.")
+        if int(sample_rate) != self._sample_rate:
+            raise RuntimeError(
+                f"Qwen3-TTS returned {sample_rate} Hz audio, expected {self._sample_rate} Hz."
+            )
+        cap_seconds = max_new / AUDIO_TOKENS_PER_SECOND
+        for wav, text, out_path in zip(wavs, texts, out_paths):
+            if wav is None or getattr(wav, "ndim", 1) != 1 or len(wav) == 0:
+                raise RuntimeError("Qwen3-TTS returned no mono audio for a segment.")
+            sf.write(str(out_path), wav, sample_rate, subtype="PCM_16")
+            if len(wav) / float(sample_rate) >= 0.95 * cap_seconds:
+                logger.warning(
+                    "engine.generate.hit_token_cap chars=%d max_new=%d seconds=%.1f "
+                    "(audio may be truncated or the model failed to stop)",
+                    len(text),
+                    max_new,
+                    len(wav) / float(sample_rate),
+                )
+
+    def info(self) -> dict:
+        data = super().info()
+        data.pop("codec_model", None)
+        data.pop("codec_revision", None)
+        data.update(
+            {
+                "device": self._device,
+                "dtype": self._dtype_name,
+                "attention": self._attention,
+            }
+        )
+        data.update(_gpu_details())
         return data
 
 
@@ -752,7 +1110,14 @@ class FakeEngine(BaseEngine):
             },
         }
 
-    def _synthesize(self, text: str, language: str, reference: Path | None, out_path: Path) -> None:
+    def _synthesize(
+        self,
+        text: str,
+        language: str,
+        reference: Path | None,
+        out_path: Path,
+        reference_text: str = "",
+    ) -> None:
         moss_language_name(language)
         self.calls.append((text, language, str(reference) if reference else ""))
         seconds = max(0.3, len(text) / 15.0)
@@ -767,4 +1132,6 @@ class FakeEngine(BaseEngine):
 def create_engine(settings: Settings) -> BaseEngine:
     if settings.fake_engine:
         return FakeEngine(settings)
-    return MossEngine(settings)
+    if settings.engine == "moss":
+        return MossEngine(settings)
+    return Qwen3Engine(settings)

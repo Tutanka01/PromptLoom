@@ -23,6 +23,9 @@ celery_app.conf.update(
     # process 5 minutes later if the soft one was swallowed.
     task_soft_time_limit=settings.task_time_limit_seconds,
     task_time_limit=settings.task_time_limit_seconds + 300,
+    # With acks_late, Redis redelivers a task still unacked after this delay
+    # (default 1 h), i.e. a long CPU job would run twice: outlive the hard limit.
+    broker_transport_options={"visibility_timeout": settings.task_time_limit_seconds + 3600},
 )
 
 # Retention sweep: a periodic Celery beat task deletes artifact directories of

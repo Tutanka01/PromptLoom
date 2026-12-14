@@ -60,8 +60,9 @@ services:
       # worker, so both mount the same volume.
       VIDEO_API_DOCUMENTS_ROOT: /data/documents
       VIDEO_API_REPO_ROOT: /workspace
-      VIDEO_API_VOICE_ENGINE: ${VIDEO_API_VOICE_ENGINE:-chatterbox}
-      VIDEO_API_VOICE_COMMAND: ${VIDEO_API_VOICE_COMMAND:-python generate_voice_en.py --engine chatterbox --exaggeration 0.45 --cfg-weight 0.55 --temperature 0.55 --tail-padding 0.45}
+      # Default: Qwen3-TTS on the speech server (`tts` service of the root stack).
+      VIDEO_API_VOICE_ENGINE: ${VIDEO_API_VOICE_ENGINE:-qwen3-remote}
+      VIDEO_API_VOICE_COMMAND: ${VIDEO_API_VOICE_COMMAND:-python generate_voice_en.py --engine chatterbox --exaggeration 0.45 --cfg-weight 0.55 --temperature 0.55 --tail-padding 0.9}
       # Kokoro engine knobs (used only when VIDEO_API_VOICE_ENGINE=kokoro):
       # language (en|fr) and the Kokoro voice id (e.g. af_bella EN, ff_siwis FR).
       VIDEO_API_VOICE_LANGUAGE: ${VIDEO_API_VOICE_LANGUAGE:-en}
@@ -84,8 +85,15 @@ services:
       # (docker compose up --build).
       HF_HOME: /data/model-cache/hf
       TORCH_HOME: /data/model-cache/torch
-      # Remote GPU TTS server, apps/tts-server (VIDEO_API_VOICE_ENGINE=moss-remote).
-      VIDEO_API_TTS_SERVER_URL: ${VIDEO_API_TTS_SERVER_URL:-}
+      # Qwen3 engine knobs (VIDEO_API_VOICE_ENGINE=qwen3-remote): model and commit
+      # the speech server must run, and the default voice-bank id ("{language}"
+      # = job language, i.e. the shipped narrator-<code> voices).
+      VIDEO_API_QWEN3_TTS_MODEL: ${VIDEO_API_QWEN3_TTS_MODEL:-Qwen/Qwen3-TTS-12Hz-1.7B-Base}
+      VIDEO_API_QWEN3_TTS_MODEL_REVISION: ${VIDEO_API_QWEN3_TTS_MODEL_REVISION:-fd4b254389122332181a7c3db7f27e918eec64e3}
+      VIDEO_API_QWEN3_TTS_VOICE: ${VIDEO_API_QWEN3_TTS_VOICE:-narrator-{language}}
+      # Speech server, apps/tts-server (qwen3-remote / moss-remote). Default: the
+      # in-stack `tts` service; set a GPU host URL to offload elsewhere.
+      VIDEO_API_TTS_SERVER_URL: ${VIDEO_API_TTS_SERVER_URL:-http://tts:8100}
       VIDEO_API_TTS_SERVER_API_KEY: ${VIDEO_API_TTS_SERVER_API_KEY:-}
       VIDEO_API_TTS_SERVER_TIMEOUT: ${VIDEO_API_TTS_SERVER_TIMEOUT:-3600}
       # manim (default) keeps the Python/Manim path; remotion switches to the

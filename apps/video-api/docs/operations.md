@@ -132,15 +132,103 @@ VIDEO_API_WORKER_CONCURRENCY=1
 
 ### Voix
 
+Par defaut, la narration vient de **Qwen3-TTS 1.7B** (clonage de voix, modele
+`Qwen/Qwen3-TTS-12Hz-1.7B-Base`, Apache-2.0) servi par `apps/tts-server`, qui
+fait partie de la stack racine (service `tts`, joint par le worker sur
+`http://tts:8100`) :
+
 ```text
-VIDEO_API_VOICE_ENGINE=chatterbox
-VIDEO_API_VOICE_COMMAND=python generate_voice_en.py --engine chatterbox --exaggeration 0.45 --cfg-weight 0.55 --temperature 0.55 --tail-padding 0.45
+VIDEO_API_VOICE_ENGINE=qwen3-remote          # defaut
+VIDEO_API_QWEN3_TTS_VOICE=narrator-{language} # defaut : narrateur natif par langue
+VIDEO_API_TTS_SERVER_URL=http://tts:8100     # defaut : service de la stack
 ```
 
-Par defaut Docker utilise Chatterbox principal non-turbo. Le champ API `language`
-choisit la langue de sortie demandee au LLM et transmise au TTS. Pour les langues
-au-dela de EN/FR, utiliser `VIDEO_API_VOICE_ENGINE=moss` et eviter
-`quality_profile=draft`, car `draft` force Kokoro pour accelerer les iterations.
+Sur une machine sans GPU NVIDIA (Mac), le service tourne sur CPU : ca marche,
+mais plus lentement que le temps reel. Sur un hote NVIDIA (DGX), ajouter une
+fois dans le `.env` racine :
+
+```text
+COMPOSE_FILE=compose.yaml:apps/tts-server/compose.gpu.yaml
+```
+
+et la meme commande `docker compose up -d --build` reserve le GPU pour `tts`.
+Le checkpoint (~4,5 Go) est telecharge a la premiere synthese dans le volume
+`tts_data`, puis reutilise. Pendant ce temps `curl localhost:8100/healthz`
+repond `state: loading` et `docker compose logs -f tts` montre le
+telechargement ; `device`, `dtype` et `model` y indiquent ce qui tourne.
+Le worker attend le serveur vocal tant qu'il repond, aussi lent soit-il :
+`VIDEO_API_TTS_SERVER_TIMEOUT` (defaut 3600 s) borne seulement la duree
+pendant laquelle le serveur peut rester **injoignable** en cours de job (un
+serveur injoignable des l'envoi du batch fait echouer le job tout de suite).
+La duree totale de l'etape voix est bornee par
+`VIDEO_API_COMMAND_TIMEOUT_SECONDS`.
+
+Mesure de reference (Mac Apple Silicon, Docker 15 CPU / 7,75 Gio, BF16, CPU) :
+~18 a 20 s de calcul par seconde de voix (RTF ~19), pic memoire du service
+`tts` ~5,5 Gio (prevoir cette marge dans la memoire allouee a Docker, sinon
+risque d'OOM), premiere voix 5,5 min apres la demande (telechargement +
+chargement ~3 min compris). Une narration de 12 min prend donc ~4 h sur CPU ;
+les plafonds par defaut en tiennent compte (`VIDEO_API_COMMAND_TIMEOUT_SECONDS`
+8 h, `VIDEO_API_TASK_TIME_LIMIT_SECONDS` 10 h). Le GPU est le chemin rapide
+prevu, mais il **n'a pas encore ete valide sur du vrai materiel** (ni vitesse,
+ni audio) ; une fois mesure, ces plafonds pourront etre baisses.
+
+Pour deporter la synthese sur une autre machine (un portable vers un serveur
+GPU) : lancer `apps/tts-server` seul sur cette machine, avec
+`TTS_SERVER_API_KEYS` (voir `apps/tts-server/README.md`), puis dans le `.env`
+racine du portable :
+
+```text
+VIDEO_API_TTS_SERVER_URL=http://<ip-serveur-gpu>:8100
+VIDEO_API_TTS_SERVER_API_KEY=<cle>
+```
+
+Le service `tts` local demarre toujours mais reste froid : il ne charge son
+modele qu'a la premiere synthese qu'on lui demande.
+
+Une voix Qwen3 est une entree de la banque de voix (WAV + `reference_text`
+exact). Sans champ `voice`, un job prend `narrator-<langue>` : huit narratrices
+synthetiques (zh, en, de, fr, ru, pt, es, it) sont livrees dans
+`apps/video-api/voice-bank`. Chaque segment clone la meme reference fixe : pas
+d'ancrage sur un segment genere. Le worker envoie le modele et le commit
+attendus (`VIDEO_API_QWEN3_TTS_MODEL`, `VIDEO_API_QWEN3_TTS_MODEL_REVISION`) :
+un serveur qui fait tourner autre chose (MOSS par exemple) repond `409` et le
+job echoue clairement. Une langue que Qwen3 ne parle pas (l'arabe, par
+exemple) est refusee des `POST /v1/videos` (`422`, message nommant MOSS).
+Ajouter une voix : deposer `<id>.wav` + `<id>.json` (avec `reference_text`)
+dans `apps/video-api/voice-bank` (voir son `README.md`) ; en creer ou en
+regenerer une : `apps/tts-server/scripts/design_voice.py` (voir
+`apps/tts-server/README.md`).
+
+Chatterbox reste disponible :
+
+```text
+VIDEO_API_VOICE_ENGINE=chatterbox
+VIDEO_API_VOICE_COMMAND=python generate_voice_en.py --engine chatterbox --exaggeration 0.45 --cfg-weight 0.55 --temperature 0.55 --tail-padding 0.9
+```
+
+`VIDEO_API_VOICE_TAIL_PADDING` (defaut `0.9` s, tous moteurs sauf la commande
+Chatterbox ci-dessus qui porte son propre `--tail-padding`) est le silence ajoute
+apres la narration de chaque scene. Il fait partie de la duree de la scene : le
+visuel reste complet pendant que la voix respire avant l'idee suivante (0,45 s
+enchainait les scenes sans pause perceptible). Ce reglage n'entre pas dans
+l'empreinte du cache audio : le modifier ne resynthetise aucune voix, seules les
+copies `*.padded.wav`, `durations.json` et le rendu sont refaits.
+
+Le champ API `language` choisit la langue de sortie demandee au LLM et
+transmise au TTS. Pour l'arabe et les autres langues hors Qwen3, utiliser
+`VIDEO_API_VOICE_ENGINE=moss-remote` (serveur vocal en `TTS_SERVER_ENGINE=moss`)
+ou `moss`, et eviter `quality_profile=draft`, car `draft` force Kokoro pour
+accelerer les iterations. `POST /v1/videos` refuse (`422`) une langue que le
+moteur du profil demande ne parle pas.
+
+Les moteurs `chatterbox`, `local` et `command` lancent tous
+`VIDEO_API_VOICE_COMMAND`. La langue n'y est controlee que si cette commande
+passe `--engine chatterbox` ou `--engine chatterbox-turbo` (aussi
+`--engine=...`) au `generate_voice_en.py` du projet : ces modeles ne parlent
+qu'anglais, quel que soit l'alias choisi. Toute autre commande est consideree
+comme personnalisee : ses langues sont inconnues, aucune n'est refusee, et c'est
+a elle de savoir dire la langue du job.
 
 Le moteur decide des langues reellement disponibles; `GET /v1/capabilities`
 expose la matrice effective (`languages_by_profile`), et le Studio grise ce que
@@ -148,7 +236,8 @@ le deploiement ne permet pas :
 
 | Moteur | Langues parlees | Note d'exploitation |
 | --- | --- | --- |
-| `chatterbox` | `en` | Defaut historique, lent sur CPU, timbre unique. |
+| `qwen3-remote` | `zh`, `en`, `de`, `fr`, `ru`, `pt`, `es`, `it` | Defaut. Service `tts` de la stack (CPU, ou GPU via override); voix = banque de voix. |
+| `chatterbox` | `en` (commande personnalisee : non controlees) | Ancien defaut, lent sur CPU, timbre unique. |
 | `kokoro` | `en`, `fr` | ~5x temps reel sur CPU; moteur force par `draft`. |
 | `moss` | Toutes celles acceptees par l'API | Local; prevoir un GPU. |
 | `moss-remote` | Toutes | Modele charge a la demande sur `apps/tts-server`, decharge apres grace d'inactivite. |
@@ -170,7 +259,7 @@ accepte un champ `voice` (voir `docs/api-reference.md`). Sources des voix :
   VIDEO_API_OPENAI_TTS_VOICES=narrator,calm-fr,studio-m
   ```
 
-- `moss` / `moss-remote` : la **banque de voix** — un dossier de WAV de
+- `qwen3-remote`, `moss` / `moss-remote` : la **banque de voix** — un dossier de WAV de
   reference monte en lecture seule dans `api` et `worker`
   (`apps/video-api/voice-bank` -> `/data/voices` par defaut) :
 
@@ -181,8 +270,11 @@ accepte un champ `voice` (voir `docs/api-reference.md`). Sources des voix :
   Chaque `<id>.wav` (+ sidecar `<id>.json` optionnel : label, description,
   languages, reference_text) devient une voix ; format detaille dans
   `apps/video-api/voice-bank/README.md`. La reference est passee au moteur
-  local ou uploadee au serveur GPU (`reference_audio_b64`), ce qui fixe aussi
-  le timbre MOSS, sinon non deterministe d'un job a l'autre. Le cache audio par
+  local ou uploadee au serveur GPU (`reference_audio_b64`, et pour Qwen3 sa
+  transcription `reference_text`), ce qui fixe aussi le timbre MOSS, sinon non
+  deterministe d'un job a l'autre. Qwen3 exige la transcription exacte du WAV ;
+  sans elle, le serveur bascule explicitement (avertissement dans les logs) sur
+  un clonage par empreinte vocale seule, de moindre qualite. Le cache audio par
   segment est fingerprinte sur le chemin de la reference : pour changer le
   contenu d'un WAV, renomme-le (nouvel id) plutot que de le remplacer en place.
 - `chatterbox` : timbre unique, aucune voix selectionnable.
@@ -199,7 +291,7 @@ VIDEO_API_MOSS_TTS_VOICE=            # optionnel si le modele expose des voix no
 VIDEO_API_MOSS_TTS_REFERENCE_AUDIO=  # optionnel, zero-shot cloning si supporte
 VIDEO_API_MOSS_TTS_REFERENCE_TEXT=   # texte de la reference, si requis
 VIDEO_API_MOSS_TTS_CONSISTENT_VOICE=1 # stabilise automatiquement la voix entre scenes
-VIDEO_API_VOICE_TAIL_PADDING=0.45
+VIDEO_API_VOICE_TAIL_PADDING=0.9
 ```
 
 La langue parlee vient du champ API `language` du job. Les fichiers restent
@@ -221,7 +313,9 @@ Placeholders disponibles : `{text_file}`, `{text_json}`, `{output}`, `{language}
 doit transmettre `{reference_audio}` au moteur TTS si celui-ci accepte une
 reference de voix.
 
-Pour deporter MOSS-TTS sur un serveur GPU dedie (voir `apps/tts-server/README.md`),
+Pour deporter MOSS-TTS sur un serveur GPU dedie, lance avec
+`TTS_SERVER_ENGINE=moss` (positionne avant le build : l'image n'installe que
+les dependances de son moteur ; voir `apps/tts-server/README.md`),
 le moteur `moss-remote` envoie les textes des segments au serveur et telecharge
 les WAV PCM16 ; le modele y est charge a la demande et decharge apres la grace
 d'inactivite. Les WAV
@@ -237,9 +331,11 @@ VIDEO_API_TTS_SERVER_TIMEOUT=3600
 
 Sur le serveur GPU, les poids, le code distant et le codec doivent être épinglés
 à des commits immuables. Configurer ces variables dans
-`apps/tts-server/.env` :
+`apps/tts-server/.env` (vides, `TTS_SERVER_MODEL*` prennent le depot et le
+commit epingles du moteur choisi) :
 
 ```text
+TTS_SERVER_ENGINE=moss
 TTS_SERVER_MODEL=OpenMOSS-Team/MOSS-TTS-v1.5
 TTS_SERVER_MODEL_REVISION=cdd3b911b1585e3f2dbc7775ef10f9926f58850a
 TTS_SERVER_CODEC_MODEL=OpenMOSS-Team/MOSS-Audio-Tokenizer
@@ -262,9 +358,14 @@ est déjà connue sont publiés avant la FIFO GPU ; seuls les misses y entrent. 
 chaque poll, le worker télécharge
 immédiatement les segments prêts dans `<clé>.wav.part`, vérifie le conteneur
 RIFF/WAVE et le PCM16 mono 24 kHz complet, puis publie le WAV par renommage
-atomique. Si le serveur est injoignable ou si le job TTS echoue, le job video
-echoue avec l'erreur dans `logs/voice.log`, même si certains WAV avaient déjà
-été téléchargés — il n'y a pas de bascule silencieuse vers une autre voix.
+atomique. Si le serveur est injoignable, refuse le batch (`409`, `422`, toute
+erreur HTTP sauf `413`), fait echouer son job ou le perd (redemarrage), le job
+video echoue tout de suite, sans reparation LLM (reecrire la narration ne
+repare pas un serveur) : le message du serveur devient l'erreur du job, le
+detail reste dans `logs/voice.log`, même si certains WAV avaient déjà été
+téléchargés — il n'y a pas de bascule silencieuse vers une autre voix. Seul un
+`413` (segment trop long, trop de segments) part en reparation, car une
+narration plus courte le corrige.
 
 Pour utiliser un modele de synthese vocale expose par le meme endpoint
 OpenAI-compatible que le LLM :
@@ -275,7 +376,7 @@ VIDEO_API_OPENAI_TTS_MODEL=<modele-tts-expose-par-ton-serveur>
 VIDEO_API_OPENAI_TTS_VOICE=<voix-supportee>
 VIDEO_API_OPENAI_TTS_FORMAT=wav
 VIDEO_API_OPENAI_TTS_SPEED=1.0
-VIDEO_API_VOICE_TAIL_PADDING=0.45
+VIDEO_API_VOICE_TAIL_PADDING=0.9
 ```
 
 Le worker reutilise `OPENAI_BASE_URL` et `OPENAI_API_KEY`. La cle est transmise en
@@ -527,11 +628,21 @@ fatalite ailleurs.
 ```text
 VIDEO_API_KEYS=                   # cles API (separees par des virgules) ; vide = ouvert
 VIDEO_API_WEBHOOK_SECRET=         # signe les webhooks callback_url (HMAC-SHA256)
-VIDEO_API_TASK_TIME_LIMIT_SECONDS=10800  # plafond Celery par job (soft ; hard = +300s)
-VIDEO_API_STALE_JOB_HOURS=6       # reaper au demarrage de l'API (jobs figes -> failed_stale)
+VIDEO_API_TASK_TIME_LIMIT_SECONDS=36000  # plafond Celery par job (soft ; hard = +300s)
+VIDEO_API_COMMAND_TIMEOUT_SECONDS=28800  # plafond par commande (voix, rendu)
+VIDEO_API_STALE_JOB_HOURS=6       # reaper au demarrage de l'API (jobs figes -> failed_stale), voir ci-dessous
 VIDEO_API_JOB_TTL_DAYS=15         # retention : supprime /data/jobs/<id> des jobs terminaux > 15j ; 0 = jamais
 VIDEO_API_GC_INTERVAL_HOURS=6     # cadence du GC periodique (Celery beat dans le worker)
 ```
+
+Le reaper ne marque jamais `failed_stale` un job immobile depuis moins de deux
+limites dures (`2 x (VIDEO_API_TASK_TIME_LIMIT_SECONDS + 300 s)`, ~20 h par
+defaut) : un job peut rester sans progres une limite entiere pendant qu'il
+tourne ou qu'il attend derriere le job en cours, et une langue secondaire
+attend un job maitre qui a pu lui-meme attendre. `VIDEO_API_STALE_JOB_HOURS`
+ne compte que s'il est plus grand (limite courte sur GPU, par exemple). Avec
+plus d'un job en attente devant lui (concurrence 1), un job peut encore etre
+marque a tort.
 
 ### Retention des artefacts
 
@@ -626,7 +737,17 @@ docker compose -f compose.yaml -f apps/video-api/compose.gpu.yaml up
 
 Elle reserve des devices NVIDIA pour le worker.
 
-Sur Apple Silicon, cette config GPU n'est pas utile. Chatterbox utilisera ce que Torch detecte dans le conteneur.
+Le serveur vocal `tts` (Qwen3 par defaut) a sa propre surcouche,
+`apps/tts-server/compose.gpu.yaml`. Pour qu'un simple `docker compose up -d`
+l'utilise sur un hote NVIDIA, la declarer une fois dans le `.env` racine
+(ajouter `:apps/video-api/compose.gpu.yaml` pour aussi donner le GPU au worker) :
+
+```text
+COMPOSE_FILE=compose.yaml:apps/tts-server/compose.gpu.yaml
+```
+
+Sur Apple Silicon, ces configs GPU ne sont pas utiles : le serveur vocal tourne
+sur CPU (`device: cpu` dans `curl localhost:8100/healthz`).
 
 ## Depannage
 

@@ -7,7 +7,11 @@ import pytest
 from fastapi.testclient import TestClient
 
 import video_api.main as main_module
-from video_api.capabilities import capabilities_payload, languages_for_family
+from video_api.capabilities import (
+    capabilities_payload,
+    languages_for_family,
+    unsupported_languages_error,
+)
 from video_api.config import Settings
 from video_api.languages import SUPPORTED_LANGUAGES
 
@@ -33,6 +37,26 @@ def test_chatterbox_is_english_only_and_offers_no_voice_selection() -> None:
     assert payload["voice_selection_by_profile"]["standard"] is False
     # Draft still forces Kokoro, which does expose voices.
     assert payload["voice_selection_by_profile"]["draft"] is True
+
+
+def test_a_custom_voice_command_is_not_language_gated() -> None:
+    # Whatever the alias, the gate follows the command: only the project's
+    # Chatterbox is known to be English-only.
+    custom = Settings(voice_engine="command", voice_command="python my_tts.py --lang ar")
+    assert capabilities_payload(custom)["languages_by_profile"]["standard"] == list(
+        SUPPORTED_LANGUAGES
+    )
+    assert unsupported_languages_error(custom, "standard", ["ar", "fr"]) is None
+    assert unsupported_languages_error(custom, "draft", ["ar"]) is not None  # Kokoro
+
+    stock = "python generate_voice_en.py --engine chatterbox --tail-padding 0.9"
+    for engine in ("chatterbox", "local", "command"):
+        settings = Settings(voice_engine=engine, voice_command=stock)
+        assert unsupported_languages_error(settings, "standard", ["fr"]) is not None
+    turbo = Settings(
+        voice_engine="local", voice_command="python generate_voice_en.py --engine=chatterbox-turbo"
+    )
+    assert capabilities_payload(turbo)["languages_by_profile"]["standard"] == ["en"]
 
 
 def test_languages_for_family_defaults_to_full_catalog() -> None:

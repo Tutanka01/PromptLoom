@@ -131,10 +131,16 @@ directe :
              -> mastering/loudnorm -> AAC du MP4 final
 ```
 
-Il ne doit produire aucun MP3 intermédiaire. En mode `moss-remote`, un segment
+Il ne doit produire aucun MP3 intermédiaire. En mode `qwen3-remote` ou
+`moss-remote`, le worker attend le serveur vocal tant qu'il répond
+(`VIDEO_API_TTS_SERVER_TIMEOUT` borne seulement une indisponibilité), et un segment
 prêt est téléchargé dans `<scene>.wav.part`, validé comme WAV PCM16 mono 24 kHz
 complet, puis publié avec `os.replace`. Un échec ne doit ni remplacer un WAV
-valide existant ni laisser de fichier `.part`.
+valide existant ni laisser de fichier `.part`. Une erreur côté serveur
+(injoignable, HTTP autre que `413`, job échoué ou perdu) lève `TTSServerError` ;
+le script imprime alors `TTS_SERVER_ERROR: <message>` en dernière ligne, que
+`pipeline/voice.py` convertit en `VoiceInfrastructureError` : le job échoue sans
+réparation LLM. Garder ce marqueur identique des deux côtés.
 
 ### `pipeline/align.py`
 
@@ -296,6 +302,6 @@ Attention : un rendu complet peut etre long et consommer beaucoup de CPU/GPU/RAM
 
 - Ne pas ecrire les jobs API dans le dossier source `videos/`.
 - Ne pas supprimer les volumes avec `docker compose down -v` sans vouloir perdre les jobs.
-- Garder le worker a concurrence 1 tant que Chatterbox/Manim ne sont pas profiles.
+- Garder le worker a concurrence 1 tant que la voix (serveur vocal sérialisé, Chatterbox)/Manim ne sont pas profiles.
 - Ajouter les validations avant d'ajouter de l'automatisation LLM plus libre.
 - Ne pas servir un MP4 si les controles finaux echouent.

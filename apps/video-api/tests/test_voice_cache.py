@@ -128,3 +128,15 @@ def test_voice_signature_ignores_server_location_and_secrets() -> None:
 def test_segment_fingerprint_normalizes_whitespace() -> None:
     assert segment_fingerprint("a  b\nc", "s") == segment_fingerprint("a b c", "s")
     assert segment_fingerprint("a b", "s") != segment_fingerprint("a c", "s")
+
+
+def test_voice_signature_ignores_tail_padding() -> None:
+    """The pause between scenes is applied to copies of the raw WAVs: tuning it
+    must not invalidate (and re-synthesize) any cached segment."""
+    short = Settings(voice_engine="moss-remote", tts_server_url="http://gpu:8100", voice_tail_padding=0.45)
+    long = Settings(voice_engine="moss-remote", tts_server_url="http://gpu:8100", voice_tail_padding=0.9)
+    assert voice_signature(short) == voice_signature(long)
+
+    a = Settings(voice_engine="chatterbox", voice_command="python generate_voice_en.py --engine chatterbox --tail-padding 0.45")
+    b = Settings(voice_engine="chatterbox", voice_command="python generate_voice_en.py --engine chatterbox --tail-padding=0.9")
+    assert voice_signature(a) == voice_signature(b)

@@ -12,6 +12,8 @@ No secrets leave this module: provider *names* are exposed, keys never.
 """
 from __future__ import annotations
 
+import shlex
+
 from video_api.config import Settings
 from video_api.languages import SUPPORTED_LANGUAGES
 from video_api.schemas import (
@@ -46,9 +48,13 @@ RENDER_ENGINES = ("manim", "remotion")
 _KOKORO_LANGUAGES = tuple(
     sorted({code for voice in KOKORO_VOICES for code in (voice.languages or ())})
 )
+# Qwen3-TTS-12Hz-1.7B-Base, per its model card and the pinned config.json:
+# zh en ja ko de fr ru pt es it (ja/ko are outside SUPPORTED_LANGUAGES). No ar.
+_QWEN3_LANGUAGES = ("zh", "en", "ja", "ko", "de", "fr", "ru", "pt", "es", "it")
 _FAMILY_LANGUAGES: dict[str, tuple[str, ...] | None] = {
     "chatterbox": ("en",),
     "kokoro": _KOKORO_LANGUAGES,
+    "qwen3": _QWEN3_LANGUAGES,
 }
 
 
@@ -58,6 +64,51 @@ def languages_for_family(family: str) -> list[str]:
     if allowed is None:
         return list(SUPPORTED_LANGUAGES)
     return [code for code in SUPPORTED_LANGUAGES if code in allowed]
+
+
+def _runs_project_chatterbox(command: str) -> bool:
+    """True when VIDEO_API_VOICE_COMMAND passes `--engine chatterbox` (or
+    chatterbox-turbo) to generate_voice_en.py: the English-only models."""
+    try:
+        args = shlex.split(command)
+    except ValueError:
+        return False
+    engines = [value for flag, value in zip(args, args[1:]) if flag == "--engine"]
+    engines += [arg.split("=", 1)[1] for arg in args if arg.startswith("--engine=")]
+    return any(engine in {"chatterbox", "chatterbox-turbo"} for engine in engines)
+
+
+def languages_for_profile(settings: Settings, profile: str | None) -> list[str]:
+    """Languages the engine that speaks this profile covers. The chatterbox /
+    local / command engines run VIDEO_API_VOICE_COMMAND: only the project's
+    Chatterbox is known to be English-only; any other command is the
+    operator's, with unknown languages, so nothing is refused."""
+    family = engine_family_for_profile(settings, profile)
+    if family == "chatterbox" and not _runs_project_chatterbox(settings.voice_command):
+        return list(SUPPORTED_LANGUAGES)
+    return languages_for_family(family)
+
+
+def unsupported_languages_error(
+    settings: Settings, profile: str | None, languages: list[str]
+) -> str | None:
+    """None if the engine that will speak this profile covers every language,
+    else the HTTP 422 message, naming an engine that does speak them."""
+    family = engine_family_for_profile(settings, profile)
+    allowed = languages_for_profile(settings, profile)
+    missing = [code for code in languages if code not in allowed]
+    if not missing:
+        return None
+    hint = (
+        "le profil 'draft' impose Kokoro: utilisez le profil 'standard'"
+        if (profile or "").strip().lower() == "draft"
+        else "MOSS-TTS les parle toutes: VIDEO_API_VOICE_ENGINE=moss-remote (serveur vocal "
+        "en TTS_SERVER_ENGINE=moss) ou moss"
+    )
+    return (
+        f"le moteur vocal '{family}' ne parle pas: {', '.join(missing)} "
+        f"(langues: {', '.join(allowed)}); {hint}"
+    )
 
 
 def _provider_feature(provider: str) -> dict:
@@ -71,7 +122,7 @@ def capabilities_payload(settings: Settings) -> dict:
         profile: engine_family_for_profile(settings, profile) for profile in QUALITY_PROFILES
     }
     languages_by_profile = {
-        profile: languages_for_family(family) for profile, family in engine_by_profile.items()
+        profile: languages_for_profile(settings, profile) for profile in QUALITY_PROFILES
     }
     voice_selection_by_profile = {
         profile: len(voices_for_family(settings, family)) > 0

@@ -15,9 +15,10 @@ compose.yaml
        -> api + worker + redis + postgres
   -> apps/studio/compose.yaml
        -> studio (nginx : front-end + proxy /v1 vers api)
+  -> service tts (extends apps/tts-server/compose.yaml)
 
 apps/tts-server/
-  -> accélérateur TTS GPU optionnel
+  -> serveur vocal (Qwen3-TTS par défaut, MOSS-TTS en option)
 
 videos/ + docs/videos/
   -> productions Linux historiques et références qualité
@@ -46,8 +47,11 @@ métier ne doit pas vivre ici sans exister d'abord côté API.
 
 ### `apps/tts-server/`
 
-Service optionnel et indépendant. Il expose MOSS-TTS sur une machine GPU et ne
-doit pas devenir une dépendance obligatoire de l'API.
+Serveur vocal : Qwen3-TTS par défaut (moteur `qwen3-remote` de l'API), MOSS-TTS
+en option. Il tourne dans la stack racine (service `tts`, CPU, ou GPU avec
+`apps/tts-server/compose.gpu.yaml`), ou seul sur une machine GPU dédiée.
+L'API ne l'appelle qu'en HTTP depuis le worker ; les autres moteurs vocaux
+(Kokoro, Chatterbox, OpenAI) n'en dépendent pas.
 
 ### `docs/`
 

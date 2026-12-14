@@ -86,7 +86,8 @@ seul, viser une autre API ou configurer l'authentification.
 
 ### 1. Prérequis
 
-- Docker avec Docker Compose 2.20 ou plus récent;
+- Docker avec Docker Compose 2.24 ou plus récent (le `compose.yaml` racine
+  utilise `!override`);
 - un endpoint LLM compatible OpenAI pour une vraie génération;
 - suffisamment d'espace disque pour l'image worker, qui inclut les moteurs de
   rendu et les dépendances audio;
@@ -114,15 +115,19 @@ Sans LLM, `VIDEO_API_FAKE_LLM=1` permet de vérifier le pipeline avec un
 blueprint déterministe. Ce mode évite l'appel LLM, mais la voix et le rendu
 restent de vraies étapes.
 
-Choisis aussi ton moteur vocal — le fichier d'exemple part sur `chatterbox`,
-qui ne parle qu'anglais et reste lent sur CPU :
+La voix par défaut est Qwen3-TTS (8 langues), servie par le service `tts` de
+la stack : rien à configurer. Sans GPU NVIDIA elle tourne sur CPU : mesuré
+~19× plus lent que le temps réel sur un Mac (~4 h pour 12 min de narration),
+avec un pic de ~5,5 Gio pour ce service ; le premier job télécharge ~4,5 Go de
+poids. Le GPU est le chemin rapide prévu, pas encore validé sur du vrai
+matériel. Sur un hôte NVIDIA, ajoute une fois au `.env` :
 
 ```text
-VIDEO_API_VOICE_ENGINE=kokoro   # EN/FR, ~5x temps réel sur CPU
+COMPOSE_FILE=compose.yaml:apps/tts-server/compose.gpu.yaml
 ```
 
 Voir [Choisir son moteur vocal](#choisir-son-moteur-vocal) pour les autres
-langues.
+moteurs (Kokoro pour itérer vite en EN/FR, MOSS pour l'arabe).
 
 ### 3. Vérifier et lancer
 
@@ -195,16 +200,19 @@ choix décide des langues disponibles et du temps d'attente de chaque job.
 
 | `VIDEO_API_VOICE_ENGINE` | Langues | Coût / vitesse | Voix sélectionnable |
 | --- | --- | --- | --- |
-| `chatterbox` *(défaut du `.env.example`)* | Anglais uniquement | Lent sur CPU | Non |
+| `qwen3-remote` *(défaut)* | zh, en, de, fr, ru, pt, es, it | Service `tts` de la stack : GPU via override, sinon CPU (lent) | Oui, banque de voix (narratrice native par langue par défaut) |
+| `chatterbox` | Anglais uniquement | Lent sur CPU | Non |
 | `kokoro` | `en`, `fr` | Local, ~5× temps réel sur CPU | 8 voix cataloguées |
 | `moss` | Toutes | Local, lourd — GPU conseillé | Oui, banque de voix |
 | `moss-remote` | Toutes | Déporté sur [`apps/tts-server`](apps/tts-server/README.md) | Oui, banque de voix |
 | `openai` | Selon le serveur | Réseau, rapide, facturé | Voix du serveur |
 
-- Démarrage en EN/FR sans GPU → `kokoro`.
-- Autre langue → `moss`, `moss-remote` ou `openai`; `quality_profile=draft` ne
-  convient pas, car il force Kokoro.
-- Machine GPU séparée → `moss-remote`.
+- Défaut → `qwen3-remote`, sans configuration.
+- Itérations rapides en EN/FR sans GPU → `quality_profile=draft` (force Kokoro).
+- Arabe ou autre langue hors Qwen3 → `moss-remote`, `moss` ou `openai`
+  (`POST /v1/videos` refuse en `422` une langue que le moteur ne parle pas).
+- Machine GPU séparée → `VIDEO_API_TTS_SERVER_URL` vers un `apps/tts-server`
+  lancé seul.
 
 Une erreur TTS fait échouer le job explicitement : aucun fallback de voix
 silencieux.
@@ -247,8 +255,8 @@ studio (nginx) ou client HTTP
   donc pas de CORS et lecture vidéo directe.
 - `/data/jobs` est un volume Docker partagé; l'API n'écrit pas dans les exemples
   suivis par Git.
-- `tts-server` est optionnel et permet de garder MOSS-TTS chargé sur une machine
-  GPU dédiée.
+- `tts` (`apps/tts-server`) synthétise la voix (Qwen3-TTS par défaut, MOSS en
+  option) ; il tourne dans la stack, ou seul sur une machine GPU dédiée.
 
 ## Organisation du dépôt
 
@@ -259,7 +267,7 @@ studio (nginx) ou client HTTP
 ├── apps/
 │   ├── video-api/               # produit principal
 │   ├── studio/                  # interface web de pilotage
-│   └── tts-server/              # service GPU optionnel
+│   └── tts-server/              # serveur vocal (Qwen3-TTS / MOSS-TTS)
 ├── docs/                        # parcours, architecture et références
 └── videos/
     ├── examples/                # MP4 de démonstration
@@ -280,7 +288,7 @@ make status     # affiche les services
 make logs       # suit api + worker
 make down       # arrête sans supprimer les données
 make test       # tests video-api; peut construire l'image si elle manque
-make test-tts   # tests du service TTS optionnel
+make test-tts   # tests du serveur vocal (moteur factice)
 ```
 
 Ne lance pas `docker compose down -v` sauf si tu veux supprimer les jobs et la

@@ -30,7 +30,10 @@ docker compose up --build
 ```
 
 The local `cd apps/video-api && docker compose up --build` workflow remains
-supported for component-level development.
+supported for component-level development. It has no `tts` service: point
+`VIDEO_API_TTS_SERVER_URL` at a speech server or pick another
+`VIDEO_API_VOICE_ENGINE` (e.g. `kokoro`), otherwise the default `qwen3-remote`
+voice step fails with "TTS server unreachable".
 
 Submit a job:
 
@@ -79,7 +82,7 @@ VIDEO_API_FAKE_LLM=1
 ## Architecture
 
 - `api`: FastAPI service for job creation, status, reports, and MP4 download.
-- `worker`: Celery worker that owns LLM generation, file materialization, Chatterbox voice, Manim render, ffmpeg assembly, verification, and repair.
+- `worker`: Celery worker that owns LLM generation, file materialization, the voice step (default: Qwen3-TTS on the root stack's `tts` service), Manim/Remotion render, ffmpeg assembly, verification, and repair.
 - `redis`: broker.
 - `postgres`: job metadata.
 - `video_jobs`: shared artifact volume.

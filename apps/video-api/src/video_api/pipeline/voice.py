@@ -1,6 +1,6 @@
 """Voice command resolution + per-segment TTS cache.
 
-The TTS step (Chatterbox on CPU) dominates job wall time. The copied
+The TTS step dominates job wall time. The copied
 ``generate_voice_en.py`` already skips a segment whose WAV exists
 (``should_skip_existing``), but it cannot know whether the *text* or the voice
 parameters changed since that WAV was generated. This module closes that gap:
@@ -23,6 +23,7 @@ import shlex
 from pathlib import Path
 
 from video_api.config import Settings
+from video_api.pipeline.commands import CommandExecutionError
 
 logger = logging.getLogger(__name__)
 
@@ -109,6 +110,37 @@ def voice_command_for_settings(settings: Settings) -> tuple[list[str], dict[str,
                 "VIDEO_API_MOSS_TTS_CONSISTENT_VOICE": "1" if settings.moss_tts_consistent_voice else "0",
             },
         )
+    if engine in {"qwen3-remote", "qwen3_remote", "remote-qwen3"}:
+        # Qwen3-TTS Base on the speech server: every segment clones the job's
+        # voice-bank reference, uploaded with its transcript. The reference
+        # path (not its bytes) is fingerprinted, like the MOSS engines.
+        if not settings.tts_server_url.strip():
+            raise ValueError(
+                "VIDEO_API_TTS_SERVER_URL is required when VIDEO_API_VOICE_ENGINE=qwen3-remote"
+            )
+        return (
+            [
+                "python",
+                "generate_voice_en.py",
+                "--engine",
+                "qwen3-remote",
+                "--qwen3-model",
+                settings.qwen3_tts_model,
+                "--qwen3-model-revision",
+                settings.qwen3_tts_model_revision,
+                "--qwen3-language",
+                settings.voice_language,
+                "--tail-padding",
+                f"{settings.voice_tail_padding:.3f}",
+            ],
+            {
+                "VIDEO_API_TTS_SERVER_URL": settings.tts_server_url,
+                "VIDEO_API_TTS_SERVER_API_KEY": settings.tts_server_api_key,
+                "VIDEO_API_TTS_SERVER_TIMEOUT": str(settings.tts_server_timeout_seconds),
+                "VIDEO_API_QWEN3_TTS_REFERENCE_AUDIO": settings.qwen3_tts_reference_audio,
+                "VIDEO_API_QWEN3_TTS_REFERENCE_TEXT": settings.qwen3_tts_reference_text,
+            },
+        )
     if engine in {"openai", "openai-compatible", "openai_compatible"}:
         return (
             [
@@ -130,9 +162,29 @@ def voice_command_for_settings(settings: Settings) -> tuple[list[str], dict[str,
         )
     raise ValueError(
         "Unsupported VIDEO_API_VOICE_ENGINE="
-        f"{settings.voice_engine!r}; expected 'chatterbox', 'kokoro', 'moss', "
-        "'moss-remote' or 'openai'."
+        f"{settings.voice_engine!r}; expected 'qwen3-remote', 'chatterbox', 'kokoro', "
+        "'moss', 'moss-remote' or 'openai'."
     )
+
+
+# Printed by generate_voice_en.py (qwen3-remote / moss-remote) as the last line
+# when the TTS server is unreachable, rejects the batch (any HTTP error but
+# 413), fails it or loses it (restart). Keep in sync with that script.
+TTS_SERVER_ERROR_MARKER = "TTS_SERVER_ERROR:"
+
+
+class VoiceInfrastructureError(RuntimeError):
+    """The TTS server refused, lost or failed the voice job: no narration
+    rewrite can fix that, so the job fails without an LLM repair."""
+
+
+def voice_infrastructure_error(error: CommandExecutionError) -> VoiceInfrastructureError | None:
+    """The terminal voice failure reported by the voice command, if any."""
+    for line in reversed(error.log_tail.splitlines()):
+        if line.startswith(TTS_SERVER_ERROR_MARKER):
+            message = line[len(TTS_SERVER_ERROR_MARKER):].strip()
+            return VoiceInfrastructureError(f"{message} (log: {error.log_path})")
+    return None
 
 
 # Excluded from the audio fingerprint: these change how the synthesis endpoint
@@ -141,9 +193,29 @@ def voice_command_for_settings(settings: Settings) -> tuple[list[str], dict[str,
 _SIGNATURE_ENV_EXCLUDE = ("API_KEY", "VIDEO_API_TTS_SERVER_URL", "VIDEO_API_TTS_SERVER_TIMEOUT")
 
 
+def _without_tail_padding(args: list[str]) -> list[str]:
+    """The command minus ``--tail-padding X``: the padding is applied when the
+    padded copies and durations.json are (re)written from the raw segment WAVs,
+    so tuning the pause between scenes must not re-synthesize any voice."""
+    out: list[str] = []
+    skip = False
+    for arg in args:
+        if skip:
+            skip = False
+            continue
+        if arg == "--tail-padding":
+            skip = True
+            continue
+        if arg.startswith("--tail-padding="):
+            continue
+        out.append(arg)
+    return out
+
+
 def voice_signature(settings: Settings) -> str:
     """Stable fingerprint of everything that shapes the synthesized audio."""
     args, env = voice_command_for_settings(settings)
+    args = _without_tail_padding(args)
     fingerprint_env = {
         key: value
         for key, value in (env or {}).items()

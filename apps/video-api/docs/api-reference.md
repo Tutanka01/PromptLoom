@@ -75,10 +75,13 @@ Reponse (extrait) :
 
 - `languages` : toutes les langues que l'API accepte ; `languages_by_profile`
   restreint cette liste a ce que le moteur TTS effectif de chaque profil sait
-  reellement parler (`chatterbox` = EN seul, `kokoro` = EN + FR, `moss`/`openai`
-  = tout le catalogue).
+  reellement parler (`chatterbox` = EN seul, `kokoro` = EN + FR, `qwen3` =
+  zh, en, de, fr, ru, pt, es, it, `moss`/`openai` = tout le catalogue ; une
+  `VIDEO_API_VOICE_COMMAND` personnalisee = tout le catalogue, voir
+  `operations.md`).
 - `voice_selection_by_profile` : `false` quand `GET /v1/voices` ne renverra
-  aucune voix selectionnable pour ce profil (`chatterbox`, ou banque MOSS vide).
+  aucune voix selectionnable pour ce profil (`chatterbox`, ou banque de voix
+  vide pour `qwen3`/`moss`).
 - `features.research` / `features.stock_assets` : disponibles seulement si un
   fournisseur est configure (`VIDEO_API_RESEARCH_PROVIDER`,
   `VIDEO_API_ASSET_PROVIDER`). Demander `research.required=true` sans
@@ -117,8 +120,8 @@ Reponse :
 ```
 
 - `engine` : famille de moteur effective sous le profil `standard`
-  (`kokoro`, `openai`, `moss` — cette famille couvre `moss` local et
-  `moss-remote` —, ou `chatterbox`).
+  (`qwen3` — moteur `qwen3-remote`, defaut —, `kokoro`, `openai`, `moss` —
+  cette famille couvre `moss` local et `moss-remote` —, ou `chatterbox`).
 - `engine_by_profile` : la famille reellement utilisee par profil de qualite —
   le profil `draft` force Kokoro, donc les voix selectionnables en draft ne
   sont pas celles du moteur principal.
@@ -128,9 +131,11 @@ Reponse :
 - `voices[].is_default` : voix utilisee quand la requete n'en precise aucune.
 - Provenance des voix : `kokoro` = catalogue statique cure (EN + FR) ;
   `openai` = voix classiques de `/audio/speech`, surchargable via
-  `VIDEO_API_OPENAI_TTS_VOICES` ; `moss` = un WAV de reference par voix dans la
-  banque de voix serveur (`VIDEO_API_VOICE_BANK_DIR`, voir
-  `apps/video-api/voice-bank/README.md`). `chatterbox` n'expose aucune voix.
+  `VIDEO_API_OPENAI_TTS_VOICES` ; `qwen3` et `moss` = un WAV de reference par
+  voix dans la banque de voix serveur (`VIDEO_API_VOICE_BANK_DIR`, voir
+  `apps/video-api/voice-bank/README.md`). Pour `qwen3`, `is_default` marque les
+  narratrices `narrator-<langue>` (une par langue). `chatterbox` n'expose
+  aucune voix.
 
 ## `POST /v1/videos`
 
@@ -187,7 +192,10 @@ Champs :
   hongrois, macedonien, russe et turc. La narration
   et les textes visibles sont generes dans cette langue, meme si le prompt est dans
   une autre langue. Les tags regionaux comme `fr-FR` ou `it-IT` sont normalises en
-  `fr` et `it`.
+  `fr` et `it`. Le moteur vocal effectif du profil doit parler la langue :
+  sinon `422` des la creation, avec un message qui nomme un moteur qui la parle
+  (Qwen3, le defaut, ne parle pas l'arabe : `moss-remote`). La liste par profil
+  est dans `GET /v1/capabilities` (`languages_by_profile`).
 - `languages` optionnel, liste de codes (max 8), ex. `["fr", "en", "es"]`. Quand
   elle contient plus d'une langue, l'API cree un **batch** : une video par langue,
   **contenu et script identiques**, seules la narration et les textes a l'ecran
@@ -228,10 +236,11 @@ Champs :
   le job exporte aussi un sidecar `.srt` + `.vtt` (voir `report.subtitles`).
 - `voice` optionnel : id d'une voix de `GET /v1/voices`, pour le moteur qui
   tournera reellement sous le `quality_profile` demande (`draft` force Kokoro).
-  Omis = voix par defaut du moteur (pour MOSS : timbre libre non deterministe,
-  echantillonne au premier segment puis clone sur le reste de la video). Dans
-  un batch multilingue, la meme voix narre toutes les videos : elle doit couvrir
-  toutes les langues demandees. Voix inconnue ou incompatible = `422` avec le
+  Omis = voix par defaut du moteur (pour Qwen3 : `narrator-<langue>` de la
+  banque, donc une narratrice native par video d'un batch ; pour MOSS : timbre
+  libre non deterministe, echantillonne au premier segment puis clone sur le
+  reste de la video). Dans un batch multilingue, une voix explicite narre toutes
+  les videos : elle doit couvrir toutes les langues demandees. Voix inconnue ou incompatible = `422` avec le
   detail. Si le WAV de reference d'une voix MOSS disparait entre la creation et
   l'execution, le job echoue clairement (pas de fallback de voix silencieux).
 - `document_id` optionnel : id d'un PDF envoye par `POST /v1/documents` (voir

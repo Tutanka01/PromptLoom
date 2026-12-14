@@ -1,0 +1,14 @@
+{
+  "label": "Narratrice — femme (IT)",
+  "description": "Narratrice calme et claire, ton de documentaire scientifique. Voix synthétique conçue avec Qwen3-TTS VoiceDesign (Apache-2.0).",
+  "languages": [
+    "it"
+  ],
+  "reference_text": "Benvenuti. In questo breve video vedremo con chiarezza come funzionano le cose, un passo alla volta. Prendetevi il vostro tempo, restate curiosi, e cominciamo.",
+  "source": {
+    "model": "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign",
+    "runtime": "mlx-audio 0.6.10, mlx-community/Qwen3-TTS-12Hz-1.7B-VoiceDesign-bf16@7d3824abff87e49756bb0f83fb5411de75d160c4",
+    "instruct": "A calm, clear female narrator in her thirties, a native Italian speaker with a neutral standard accent. Warm, medium-low pitch, measured and even pace, precise articulation, steady and reassuring, like a science documentary voice-over. Clean studio recording, no background noise.",
+    "seed": 11
+  }
+}

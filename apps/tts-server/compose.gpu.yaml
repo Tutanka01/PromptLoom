@@ -1,0 +1,19 @@
+# NVIDIA GPU for the speech server. Standalone (apps/tts-server):
+#   COMPOSE_FILE=compose.yaml:compose.gpu.yaml      (in apps/tts-server/.env)
+# Root stack (repository root):
+#   COMPOSE_FILE=compose.yaml:apps/tts-server/compose.gpu.yaml   (in .env)
+# Requires the NVIDIA driver and nvidia-container-toolkit on the host.
+services:
+  tts:
+    environment:
+      # Qwen3 supports batched generation (left-padded, official API): several
+      # same-voice segments per forward pass. Unmeasured on the DGX so far:
+      # validate the audio, lower to 1 if VRAM or quality suffers.
+      TTS_SERVER_BATCH_SIZE: ${TTS_SERVER_BATCH_SIZE:-4}
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]

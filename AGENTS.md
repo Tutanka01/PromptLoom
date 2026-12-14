@@ -20,7 +20,8 @@ tâche `video-api` ordinaire.
   scènes → TTS → Manim ou Remotion → ffmpeg → contrôles → MP4.
 - Les jobs vivent dans `/data/jobs/<job_id>/`, jamais dans le dossier source
   `videos/`.
-- `apps/tts-server/` est un service GPU MOSS-TTS optionnel.
+- `apps/tts-server/` est le serveur vocal (Qwen3-TTS par défaut, MOSS-TTS en
+  option) : service `tts` de la stack racine, CPU sauf override GPU.
 - `apps/studio/` est le front-end web (React/Vite/Tailwind) de pilotage de l'API.
 - Le contrat éditorial est actuellement optimisé pour les sujets STEM.
 - `videos/examples/` contient la vitrine; `videos/linux-fondamentaux/` contient
@@ -44,7 +45,7 @@ au même moment.
 | Rendu Remotion | `apps/video-api/docs/remotion-engine.md`; ajouter `remotion-catalog.md` ou `remotion-skill.md` seulement si nécessaire |
 | Génération Manim | `apps/video-api/docs/manim-generation-guidelines.md`; `manim-skill.md` seulement pour l'authoring de scènes |
 | Configuration, Docker, logs ou rétention | `apps/video-api/docs/operations.md` |
-| Service GPU TTS | `apps/tts-server/README.md` |
+| Serveur vocal (TTS) | `apps/tts-server/README.md` |
 | Front-end web de pilotage | `apps/studio/README.md` |
 | Contribution générale | `CONTRIBUTING.md` |
 | Vidéo manuelle historique | `PROCEDURE.md` et `docs/VIDEO_PRODUCTION_STANDARD.md` |
@@ -72,7 +73,7 @@ apps/video-api/src/video_api/
     verify.py             ffprobe, freezedetect, snapshots
 
 apps/video-api/remotion/  catalogue et runtime React/Remotion
-apps/tts-server/src/      API, moteur, cache et file MOSS-TTS
+apps/tts-server/src/      API, moteurs Qwen3/MOSS, cache et file
 ```
 
 ## Règles non négociables
@@ -159,6 +160,7 @@ Si le rendu est touché, ajouter un smoke render dans Docker. Si seul
 ```bash
 python3 -m py_compile $(find apps/tts-server/src apps/tts-server/tests -name '*.py' -print)
 docker compose -f apps/tts-server/compose.yaml config --quiet
+docker compose -f compose.yaml -f apps/tts-server/compose.gpu.yaml config --quiet
 apps/tts-server/.venv/bin/pytest -q apps/tts-server/tests  # si disponible
 # sinon : docker compose -f apps/tts-server/compose.yaml run --rm test
 ```

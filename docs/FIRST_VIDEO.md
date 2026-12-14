@@ -58,17 +58,24 @@ montage. Le moteur est un **choix de déploiement** (`.env`), contrairement à l
 
 | `VIDEO_API_VOICE_ENGINE` | Langues | Coût / vitesse | Voix sélectionnable |
 | --- | --- | --- | --- |
-| `chatterbox` *(défaut du fichier d'exemple)* | **anglais uniquement** | Lent sur CPU | Non, timbre unique |
+| `qwen3-remote` *(défaut)* | `zh`, `en`, `de`, `fr`, `ru`, `pt`, `es`, `it` | Service `tts` de la stack : GPU avec l'override, sinon CPU (~19× plus lent que le temps réel, mesuré sur Mac) | Oui, via la banque de voix ; narratrice native par langue par défaut |
+| `chatterbox` | **anglais uniquement** | Lent sur CPU | Non, timbre unique |
 | `kokoro` | `en`, `fr` | Local, ~5× temps réel sur CPU | 8 voix cataloguées |
 | `moss` | Toutes les langues acceptées par l'API | Local, lourd — confortable seulement avec un GPU | Oui, via la banque de voix (WAV de référence) |
-| `moss-remote` | Toutes | Déporté sur [`apps/tts-server`](../apps/tts-server/README.md), modèle gardé en VRAM | Oui, via la banque de voix |
+| `moss-remote` | Toutes | Déporté sur [`apps/tts-server`](../apps/tts-server/README.md), modèle chargé à la demande | Oui, via la banque de voix |
 | `openai` | Selon ton serveur | Appel réseau, rapide, facturé | Voix exposées par le serveur |
 
 Recommandations :
 
-- **Tu démarres, tu produis en anglais ou en français** → `kokoro`. C'est le
-  meilleur rapport qualité/temps sans GPU, et le profil `draft` l'utilise de
-  toute façon.
+- **Par défaut** → `qwen3-remote`, sans rien configurer : le service `tts`
+  démarre avec la stack et télécharge ses poids (~4,5 Go) au premier job. Sur
+  un hôte NVIDIA, ajoute `COMPOSE_FILE=compose.yaml:apps/tts-server/compose.gpu.yaml`
+  au `.env` (chemin rapide prévu, pas encore validé sur du vrai matériel).
+  Sans GPU, c'est fonctionnel mais lent : ~4 h de synthèse pour 12 min de
+  narration sur un Mac, et le service `tts` monte à ~5,5 Gio de mémoire
+  (prévois-les dans la mémoire allouée à Docker).
+- **Tu itères vite en anglais ou en français sans GPU** → `kokoro`, ou
+  simplement le profil `draft`, qui l'utilise de toute façon.
 
   ```text
   VIDEO_API_VOICE_ENGINE=kokoro
@@ -76,11 +83,12 @@ Recommandations :
   VIDEO_API_KOKORO_VOICE=af_bella  # ff_siwis pour le français
   ```
 
-- **Tu veux une autre langue** → `chatterbox` et `kokoro` ne suffisent pas.
-  Prends `moss` (avec GPU) ou `openai` (sans GPU). Attention : `quality_profile=draft`
+- **Tu veux l'arabe ou une langue hors Qwen3** → `moss-remote` (serveur en
+  `TTS_SERVER_ENGINE=moss`, image reconstruite), `moss` ou `openai`. Attention : `quality_profile=draft`
   force Kokoro et retombe donc sur EN/FR — utilise `standard` pour ces langues.
-- **Tu as une machine GPU séparée** → `moss-remote`, la meilleure combinaison
-  qualité multilingue / temps d'attente. Voir [`apps/tts-server`](../apps/tts-server/README.md).
+- **Tu as une machine GPU séparée** → lance `apps/tts-server` dessus (avec une
+  clé `TTS_SERVER_API_KEYS`) et pointe `VIDEO_API_TTS_SERVER_URL` (+
+  `VIDEO_API_TTS_SERVER_API_KEY`) vers elle. Voir [`apps/tts-server`](../apps/tts-server/README.md).
 - **Tu gardes `chatterbox`** → uniquement pour de l'anglais dont tu veux le
   timbre historique du projet, en acceptant l'attente sur CPU.
 
@@ -248,8 +256,8 @@ Le prompt peut rester en français :
 }
 ```
 
-Rappel : l'espagnol demande un moteur multilingue (`moss`, `moss-remote` ou
-`openai`), et `draft` n'est pas utilisable ici.
+Rappel : l'espagnol demande un moteur multilingue (`qwen3-remote`, le défaut,
+`moss`, `moss-remote` ou `openai`), et `draft` n'est pas utilisable ici.
 
 ### Même vidéo dans trois langues
 
@@ -290,7 +298,7 @@ demande `required: true` fait échouer le job côté API.
 | Symptôme | Cause probable | Action |
 | --- | --- | --- |
 | Le Studio affiche une erreur de connexion | API arrêtée ou clé absente. | `make health`, puis renseigne la clé dans **Réglages**. |
-| La langue voulue n'apparaît pas dans le formulaire | Le moteur TTS configuré ne la parle pas. | Passe à `moss`, `moss-remote` ou `openai` (voir étape 1). |
+| La langue voulue n'apparaît pas dans le formulaire | Le moteur TTS configuré ne la parle pas. | Passe à `moss-remote`, `moss` ou `openai` (voir étape 1). |
 | Le profil « Élevé » est désactivé | Aucun modèle vision configuré. | Configure la revue visuelle ou reste en `standard`. |
 | `/healthz` retourne `503` | Postgres ou Redis indisponible. | `docker compose ps`, puis logs du service concerné. |
 | Le job reste `queued` | Worker absent ou déconnecté de Redis. | `docker compose ps worker` et `docker compose logs worker`. |
@@ -298,7 +306,8 @@ demande `required: true` fait échouer le job côté API.
 | `failed_render` | Erreur Manim/Remotion/TTS ou timeout. | Lis le fichier complet `render-*.log` ou `voice.log`. |
 | `failed_quality` | Piste, durée, résolution ou gate qualité invalide. | Consulte `/report` et `reports/`. |
 | Le téléchargement retourne `404` | Job incomplet ou artefacts expirés. | Vérifie le statut et `VIDEO_API_JOB_TTL_DAYS`. |
-| La voix est lente | Chatterbox sur CPU. | Utilise `draft`, Kokoro, OpenAI TTS ou `moss-remote`. |
+| `voice.log` : `TTS server unreachable`, `HTTP 409` ou `Rebuild it` | Service `tts` arrêté, serveur sur un autre moteur/modèle, ou image construite pour l'autre moteur. | `curl localhost:8100/healthz` et `docker compose logs tts` ; après un changement de `TTS_SERVER_ENGINE`, `docker compose up -d --build`. |
+| La voix est lente | Qwen3 ou Chatterbox sur CPU. | Ajoute l'override GPU du service `tts`, ou utilise `draft` (Kokoro), OpenAI TTS ou un serveur vocal GPU distant. |
 
 ## Arrêter proprement
 

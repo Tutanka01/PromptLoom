@@ -17,7 +17,7 @@ from video_api.db import SessionLocal, gc_job_workspaces, get_session, init_db, 
 from video_api.documents import Document, DocumentError, DocumentNotFound, DocumentStore, gc_documents
 from video_api.logging_setup import configure_logging
 from video_api.models import VideoJob
-from video_api.capabilities import capabilities_payload
+from video_api.capabilities import capabilities_payload, unsupported_languages_error
 from video_api.schemas import (
     BatchJobRef,
     BatchStatusResponse,
@@ -54,7 +54,7 @@ async def lifespan(_: FastAPI):
     init_db(max_attempts=30, delay_seconds=2.0)
     settings.jobs_root.mkdir(parents=True, exist_ok=True)
     settings.documents_root.mkdir(parents=True, exist_ok=True)
-    reaped = reap_stale_jobs(settings.stale_job_hours)
+    reaped = reap_stale_jobs(settings.stale_job_reap_hours)
     if reaped:
         logger.warning("api.startup.reaped_stale_jobs count=%d", reaped)
     if settings.job_ttl_days > 0:
@@ -203,6 +203,9 @@ def create_video(request: VideoCreateRequest, session: Session = Depends(get_ses
             status_code=422,
             detail=f"unknown document_id {request.document_id}: upload the PDF with POST /v1/documents first",
         )
+    language_error = unsupported_languages_error(settings, request.quality_profile, languages)
+    if language_error:
+        raise HTTPException(status_code=422, detail=language_error)
     if request.voice:
         try:
             resolve_voice(settings, request.quality_profile, request.voice, languages)

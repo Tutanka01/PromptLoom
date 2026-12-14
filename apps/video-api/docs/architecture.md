@@ -25,7 +25,7 @@ FastAPI api
           +--> Pexels (acquisition optionnelle, avant rendu)
           +--> endpoint LLM compatible OpenAI
           +--> fichiers de production dans /data/jobs
-          +--> Chatterbox
+          +--> serveur vocal `tts` (Qwen3-TTS par defaut) ou TTS local
           +--> Manim ou Remotion
           +--> ffmpeg / ffprobe / freezedetect
 ```
@@ -230,11 +230,17 @@ apres la validation statique, comme avant.
 Par defaut :
 
 ```text
-Chatterbox principal non-turbo
+qwen3-remote : Qwen3-TTS 1.7B sur le service `tts` (apps/tts-server)
 ```
 
 Le moteur de voix est configurable avec `VIDEO_API_VOICE_ENGINE` :
 
+- `qwen3-remote` (defaut) : envoie les textes et la voix de la banque (WAV +
+  transcription, la meme reference fixe pour chaque segment) au serveur vocal
+  `VIDEO_API_TTS_SERVER_URL` (defaut `http://tts:8100`), puis telecharge les
+  WAV. Sans voix explicite, `narrator-<langue>`. Langues : zh, en, de, fr, ru,
+  pt, es, it ;
+- `moss-remote` : meme chemin, serveur vocal en `TTS_SERVER_ENGINE=moss` ;
 - `chatterbox` : lance la commande locale `VIDEO_API_VOICE_COMMAND` ;
 - `kokoro` : TTS local rapide (~5x temps reel CPU), EN + FR, pilote par
   `VIDEO_API_VOICE_LANGUAGE` (en/fr) et `VIDEO_API_KOKORO_VOICE` ;
@@ -382,6 +388,12 @@ Le worker peut relancer un prompt de reparation avec :
 
 Par defaut, `VIDEO_API_MAX_REPAIR_ATTEMPTS=2`.
 
+Ne sont jamais repares : une annulation, la limite de temps Celery, et un echec
+du serveur vocal (`qwen3-remote`/`moss-remote` : serveur injoignable, erreur
+HTTP autre que `413`, job TTS echoue ou interrompu par un redemarrage). Le
+script de voix signale ce dernier cas par une ligne `TTS_SERVER_ERROR:` ; le job
+echoue alors avec le message du serveur.
+
 Si les tentatives echouent, le job finit en erreur explicite. L'API ne renvoie pas une video douteuse comme si elle etait valide.
 
 ## Isolation des artefacts
@@ -412,7 +424,7 @@ VIDEO_API_WORKER_CONCURRENCY=1
 
 Raison :
 
-- Chatterbox peut saturer CPU/GPU/RAM ;
+- la voix peut saturer CPU/GPU/RAM (Chatterbox local, ou Qwen3 sur CPU dans le service `tts`, qui sérialise de toute façon les synthèses) ;
 - Manim et ffmpeg sont lourds ;
 - plusieurs rendus simultanes peuvent ralentir tout le serveur et rendre les erreurs plus difficiles a diagnostiquer.
 

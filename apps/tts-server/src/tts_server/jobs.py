@@ -5,13 +5,15 @@ Consistent-voice anchoring drives the ordering: the first available WAV
 reference for every following segment, exactly like the local ``moss`` engine
 in ``generate_voice_en.py``. So the anchor is rendered first and alone; once it
 exists, all the remaining segments share it and are generated together in
-batches of ``TTS_SERVER_BATCH_SIZE`` (1 = strictly sequential).
+batches of ``TTS_SERVER_BATCH_SIZE`` (1 = strictly sequential). Engines with
+``requires_reference`` (Qwen3) always receive an uploaded reference, so their
+jobs never chain on a generated segment.
 
 Job state lives in memory and is mirrored to ``<data>/jobs/<id>/job.json``
 after every segment, so polling clients see progress and a restarted server
 can still serve completed downloads. Jobs interrupted by a restart are marked
-failed (the video worker then retries the whole voice step, which mostly hits
-the audio cache).
+failed; the video job then fails without an LLM repair (a new job reuses the
+CAS only with TTS_SERVER_IMAGE_DIGEST set).
 """
 from __future__ import annotations
 
@@ -104,6 +106,7 @@ class Job:
     finished_at: float | None = None
     has_reference: bool = False
     model_revision: str = ""
+    reference_text: str = ""
 
 
 class JobStore:
@@ -157,6 +160,7 @@ class JobStore:
         consistent_voice: bool,
         segments: list[tuple[str, str]],
         reference_bytes: bytes | None,
+        reference_text: str = "",
     ) -> Job:
         job = Job(
             id=uuid.uuid4().hex,
@@ -167,6 +171,7 @@ class JobStore:
             segments=[SegmentState(key=key, text=text) for key, text in segments],
             has_reference=reference_bytes is not None,
             model_revision=self.settings.model_revision.strip().lower(),
+            reference_text=reference_text,
         )
         job_dir = self.job_dir(job.id)
         job_dir.mkdir(parents=True, exist_ok=True)
@@ -314,6 +319,7 @@ class JobStore:
             language=job.language,
             text=segment.text,
             reference_hash=self.cache.file_hash(anchor),
+            reference_text=job.reference_text if self.engine.requires_reference else None,
         )
         segment.synthesis_profile_id = profile_id
         return fingerprint
@@ -415,7 +421,7 @@ class JobStore:
             self._copy_cached_wav(cached, out_path)
             segment.cached = True
         else:
-            self.engine.synthesize(segment.text, job.language, anchor, out_path)
+            self.engine.synthesize(segment.text, job.language, anchor, out_path, job.reference_text)
             self.cache.store(fingerprint, out_path)
         self._finalize_segment(job, job_dir, segment, out_path)
         logger.info(
@@ -457,6 +463,7 @@ class JobStore:
                 job.language,
                 anchor,
                 [out_path for _, out_path, _ in chunk],
+                job.reference_text,
             )
             for segment, out_path, fingerprint in chunk:
                 self.cache.store(fingerprint, out_path)

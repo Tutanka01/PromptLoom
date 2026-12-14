@@ -23,7 +23,7 @@ from video_api.config import (
 from video_api.db import SessionLocal
 from video_api.event_bus import publish_job_snapshot
 from video_api.models import VideoJob
-from video_api.pipeline.commands import CommandRunner
+from video_api.pipeline.commands import CommandExecutionError, CommandRunner
 from video_api.pipeline.engine import make_engine
 from video_api.pipeline.editorial import MotionQualityError, write_editorial_artifacts
 from video_api.pipeline.llm import LLMClient
@@ -36,7 +36,11 @@ from video_api.pipeline.substep import (
     parse_remotion_frame,
     set_substep,
 )
-from video_api.pipeline.voice import voice_command_for_settings
+from video_api.pipeline.voice import (
+    VoiceInfrastructureError,
+    voice_command_for_settings,
+    voice_infrastructure_error,
+)
 from video_api.schemas import VisualReviewResult
 from video_api.schemas import ProductionOptions
 from video_api.storage import job_root
@@ -463,6 +467,8 @@ class VideoPipeline:
             if engine == "openai"
             else self.settings.moss_tts_model
             if engine in {"moss", "moss-tts", "moss_tts", "moss-remote", "moss_remote", "remote-moss"}
+            else f"{self.settings.qwen3_tts_model}@{self.settings.qwen3_tts_model_revision}"
+            if engine in {"qwen3-remote", "qwen3_remote", "remote-qwen3"}
             else "",
             overlap,
         )
@@ -691,13 +697,19 @@ class VideoPipeline:
                 )
 
                 def _run_voice() -> None:
-                    runner.run(
-                        voice_args,
-                        cwd=video_dir,
-                        log_name="voice.log",
-                        env=voice_env,
-                        on_line=voice_on_line,
-                    )
+                    try:
+                        runner.run(
+                            voice_args,
+                            cwd=video_dir,
+                            log_name="voice.log",
+                            env=voice_env,
+                            on_line=voice_on_line,
+                        )
+                    except CommandExecutionError as error:
+                        terminal = voice_infrastructure_error(error)
+                        if terminal is None:
+                            raise
+                        raise terminal from error
 
                 background_voice: _BackgroundTask | None = None
                 if voice_overlap:
@@ -1011,7 +1023,8 @@ class VideoPipeline:
             except Exception as exc:
                 # A Celery soft time limit means the whole job is out of budget:
                 # retrying the full pipeline would just hit the hard kill. A
-                # cancelled job must not be "repaired" either.
+                # cancelled job must not be "repaired" either, nor a TTS server
+                # failure that no narration rewrite can fix.
                 if _is_terminal_abort(exc):
                     raise
                 last_error = exc
@@ -1110,9 +1123,13 @@ class _BackgroundTask:
 
 def _is_terminal_abort(exc: Exception) -> bool:
     """True for the failures that end the job without a repair attempt: a user
-    cancel, and Celery's soft time limit — retrying the full pipeline would just
-    hit the hard kill, and a cancelled job must not be "repaired" either."""
-    return isinstance(exc, JobCancelled) or type(exc).__name__ == "SoftTimeLimitExceeded"
+    cancel, Celery's soft time limit — retrying the full pipeline would just
+    hit the hard kill, and a cancelled job must not be "repaired" either — and
+    a TTS server that is unreachable, refuses, fails or loses the voice batch."""
+    return (
+        isinstance(exc, (JobCancelled, VoiceInfrastructureError))
+        or type(exc).__name__ == "SoftTimeLimitExceeded"
+    )
 
 
 def _manim_failed_scene_keys(message: str) -> set[str]:

@@ -6,9 +6,20 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 
+MOSS_MODEL = "OpenMOSS-Team/MOSS-TTS-v1.5"
+# Pinned MOSS-TTS-v1.5 commit (historical name, kept for compatibility).
 DEFAULT_MODEL_REVISION = "cdd3b911b1585e3f2dbc7775ef10f9926f58850a"
 DEFAULT_CODEC_MODEL = "OpenMOSS-Team/MOSS-Audio-Tokenizer"
 DEFAULT_CODEC_REVISION = "3cd226ba2947efa357ef453bcad111b6eafba782"
+# Qwen3-TTS 1.7B voice-cloning ("Base") checkpoint, Apache-2.0. Its 12 Hz
+# speech tokenizer lives in the same repo, so this one commit pins both.
+QWEN3_MODEL = "Qwen/Qwen3-TTS-12Hz-1.7B-Base"
+QWEN3_MODEL_REVISION = "fd4b254389122332181a7c3db7f27e918eec64e3"
+# TTS_SERVER_ENGINE -> (default model repo, its pinned commit).
+ENGINE_MODELS = {
+    "qwen3": (QWEN3_MODEL, QWEN3_MODEL_REVISION),
+    "moss": (MOSS_MODEL, DEFAULT_MODEL_REVISION),
+}
 
 
 def _bool_env(name: str, default: bool = False) -> bool:
@@ -28,14 +39,14 @@ class Settings:
             key.strip() for key in os.getenv("TTS_SERVER_API_KEYS", "").split(",") if key.strip()
         )
     )
-    model_id: str = field(
-        default_factory=lambda: os.getenv("TTS_SERVER_MODEL", "OpenMOSS-Team/MOSS-TTS-v1.5")
-    )
+    # Engine served by this container: qwen3 (default) or moss. One container
+    # = one engine = one lazily-loaded model.
+    engine: str = field(default_factory=lambda: os.getenv("TTS_SERVER_ENGINE", "qwen3"))
+    # Empty = the engine's default repo (ENGINE_MODELS). A custom repo needs
+    # its own TTS_SERVER_MODEL_REVISION (explicit 40-character commit SHA).
+    model_id: str = field(default_factory=lambda: os.getenv("TTS_SERVER_MODEL", ""))
     model_revision: str = field(
-        default_factory=lambda: os.getenv(
-            "TTS_SERVER_MODEL_REVISION",
-            DEFAULT_MODEL_REVISION,
-        )
+        default_factory=lambda: os.getenv("TTS_SERVER_MODEL_REVISION", "")
     )
     codec_model_id: str = field(
         default_factory=lambda: os.getenv("TTS_SERVER_CODEC_MODEL", DEFAULT_CODEC_MODEL)
@@ -84,10 +95,10 @@ class Settings:
     cache_ttl_days: float = field(
         default_factory=lambda: float(os.getenv("TTS_SERVER_CACHE_TTL_DAYS", "30"))
     )
-    # Lazy-load grace: the ~8B checkpoint is unloaded from VRAM after this many
-    # seconds without any synthesis, then loaded again on the next miss. The
-    # synthesis profile and CAS keys survive an unload. 0 keeps the model
-    # permanently warm (previous behavior).
+    # Lazy-load grace: the checkpoint (MOSS ~8B, Qwen3 1.7B) is unloaded from
+    # VRAM after this many seconds without any synthesis, then loaded again on
+    # the next miss. The synthesis profile and CAS keys survive an unload. 0
+    # keeps the model permanently warm (previous behavior).
     model_idle_seconds: float = field(
         default_factory=lambda: float(os.getenv("TTS_SERVER_MODEL_IDLE_SECONDS", "900"))
     )
@@ -95,6 +106,17 @@ class Settings:
     # test suite and to exercise the API on a machine without GPU.
     fake_engine: bool = field(default_factory=lambda: _bool_env("TTS_SERVER_FAKE_ENGINE", False))
     log_level: str = field(default_factory=lambda: os.getenv("TTS_SERVER_LOG_LEVEL", "INFO"))
+
+    def __post_init__(self) -> None:
+        self.engine = self.engine.strip().lower()
+        if self.engine not in ENGINE_MODELS:
+            raise ValueError(
+                f"TTS_SERVER_ENGINE must be one of {sorted(ENGINE_MODELS)}, got {self.engine!r}"
+            )
+        default_model, default_revision = ENGINE_MODELS[self.engine]
+        self.model_id = self.model_id.strip() or default_model
+        if not self.model_revision.strip() and self.model_id == default_model:
+            self.model_revision = default_revision
 
     @property
     def jobs_dir(self) -> Path:

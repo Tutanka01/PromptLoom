@@ -54,6 +54,7 @@ def test_default_model_and_codec_revisions_are_immutable_commits() -> None:
 
 def test_fake_engine_builds_an_immutable_complete_profile(tmp_path) -> None:
     settings = Settings(
+        engine="moss",
         fake_engine=True,
         data_dir=tmp_path,
         image_digest=f"registry/tts@sha256:{'1' * 64}",
@@ -123,12 +124,14 @@ def test_fake_and_moss_profiles_cannot_share_an_engine_profile(tmp_path) -> None
     )
 
 
-@pytest.mark.parametrize("revision", ["", "main", "v1.5", "a" * 39, "g" * 40])
+# An empty TTS_SERVER_MODEL_REVISION means "the engine's pinned default".
+@pytest.mark.parametrize("revision", ["main", "v1.5", "a" * 39, "g" * 40])
 def test_mutable_or_invalid_model_revisions_are_rejected(
     tmp_path,
     revision: str,
 ) -> None:
     settings = Settings(
+        engine="moss",
         data_dir=tmp_path,
         model_revision=revision,
         image_digest=f"sha256:{'3' * 64}",
@@ -144,6 +147,7 @@ def test_mutable_or_invalid_codec_revisions_are_rejected(
     revision: str,
 ) -> None:
     settings = Settings(
+        engine="moss",
         data_dir=tmp_path,
         codec_revision=revision,
         image_digest=f"sha256:{'3' * 64}",
@@ -214,6 +218,7 @@ def test_moss_load_pins_weights_remote_code_and_codec(monkeypatch, tmp_path) -> 
     )
 
     settings = Settings(
+        engine="moss",
         data_dir=tmp_path,
         image_digest=f"sha256:{'4' * 64}",
     )

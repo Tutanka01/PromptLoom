@@ -68,10 +68,10 @@ def parse_remotion_frame(line: str) -> SubstepUpdate | None:
 
 # generate_voice_en.py prints one "Generating <engine> segment ..." line per
 # segment. The engine label varies (Kokoro, Chatterbox, Chatterbox Turbo,
-# OpenAI-compatible TTS, MOSS TTS) — match the family so one parser covers
-# every voice_engine setting.
+# OpenAI-compatible TTS, MOSS TTS, Qwen3 TTS) — match the family so one parser
+# covers every voice_engine setting.
 _TTS_SEGMENT_RE = re.compile(
-    r"Generating (?:Kokoro|Chatterbox(?: Turbo)?|OpenAI-compatible TTS|MOSS TTS) segment",
+    r"Generating (?:Kokoro|Chatterbox(?: Turbo)?|OpenAI-compatible TTS|MOSS TTS|Qwen3 TTS) segment",
     re.IGNORECASE,
 )
 

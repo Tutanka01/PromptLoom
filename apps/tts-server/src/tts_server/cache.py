@@ -3,7 +3,8 @@
 The cache key is fail-closed: an immutable synthesis profile captures the exact
 model/code revisions, image identity, runtime, dtype, attention backend,
 generation policy and output format. A per-request synthesis profile then adds
-the language, exact text and SHA-256 of the voice anchor. The final fingerprint
+the language, exact text, SHA-256 of the voice anchor and, for engines that
+consume it (Qwen3), the anchor's transcript. The final fingerprint
 namespaces that profile for the WAV cache. Text is never whitespace-normalized,
 because line breaks can change MOSS prosody.
 """
@@ -61,6 +62,7 @@ class AudioCache:
         language: str,
         text: str,
         reference_hash: str | None,
+        reference_text: str | None = None,
     ) -> str:
         payload = {
             "schema": PROFILE_SCHEMA,
@@ -71,6 +73,9 @@ class AudioCache:
             },
             "reference_sha256": reference_hash,
         }
+        # Omitted (not null) when unused, so existing MOSS keys stay valid.
+        if reference_text is not None:
+            payload["request"]["reference_text"] = reference_text
         return hashlib.sha256(_canonical_json(payload)).hexdigest()
 
     @staticmethod
@@ -89,12 +94,14 @@ class AudioCache:
         language: str,
         text: str,
         reference_hash: str | None,
+        reference_text: str | None = None,
     ) -> tuple[str, str]:
         profile_id = cls.synthesis_profile_id(
             engine_profile=engine_profile,
             language=language,
             text=text,
             reference_hash=reference_hash,
+            reference_text=reference_text,
         )
         return profile_id, cls.fingerprint(
             synthesis_profile_id=profile_id,

@@ -83,12 +83,12 @@ des commandes exécutées et des critères de livraison.
 | --- | --- |
 | Vérifier la mécanique sans endpoint LLM | `VIDEO_API_FAKE_LLM=1`, profil `draft`. |
 | Premier essai réel en anglais ou français | LLM réel, `VIDEO_API_VOICE_ENGINE=kokoro`, `quality_profile=draft`. |
-| Une langue autre que EN/FR | `moss`, `moss-remote` ou `openai`; le défaut `chatterbox` ne parle qu'anglais. |
+| Une langue autre que EN/FR | Le défaut `qwen3-remote` (8 langues); l'arabe demande `moss-remote`, `moss` ou `openai`. |
 | Vidéo technique finale | `technical` + `standard`, Manim ou Remotion. |
 | Vidéo narrative avec sources | `editorial`, fournisseur Tavily/Exa configuré. |
 | Motion design avancé | `cinematic`, Remotion, recherche disponible. |
 | Plusieurs langues, même contenu | `languages: ["fr", "en", "es"]`. |
-| TTS multilingue GPU | `moss-remote` + `apps/tts-server`. |
+| TTS multilingue GPU | Défaut `qwen3-remote` + `COMPOSE_FILE=compose.yaml:apps/tts-server/compose.gpu.yaml` (pas encore validé sur du vrai matériel ; sur CPU, ~19× plus lent que le temps réel). |
 
 ## Ce qu'il faut savoir avant le premier lancement
 

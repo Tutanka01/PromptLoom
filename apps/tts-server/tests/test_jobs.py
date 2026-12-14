@@ -21,6 +21,7 @@ def _write_wav(path: Path, frames: int = 2400) -> bytes:
 
 def _store(tmp_path: Path) -> tuple[Settings, FakeEngine, AudioCache, JobStore]:
     settings = Settings(
+        engine="moss",
         fake_engine=True,
         data_dir=tmp_path / "data",
         model_id="OpenMOSS-Team/MOSS-TTS-v1.5",

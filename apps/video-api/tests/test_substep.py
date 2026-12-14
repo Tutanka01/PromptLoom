@@ -44,6 +44,9 @@ def test_parse_openai_tts_segment_start() -> None:
     assert substep.parse_openai_tts_segment_start(
         "Generating MOSS TTS segment Scene1_HookEN language=fr"
     )
+    assert substep.parse_openai_tts_segment_start(
+        "Generating Qwen3 TTS segment Scene1_HookEN (downloaded, cached=False)"
+    )
     assert not substep.parse_openai_tts_segment_start("ffmpeg version 7.1.5-0+deb13u1")
 
 

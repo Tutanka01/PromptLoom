@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from video_api import config
 from video_api.config import Settings, apply_quality_profile
 
@@ -203,3 +205,13 @@ def test_voice_render_overlap_is_off_by_default(monkeypatch):
     assert Settings().voice_render_overlap is False
     monkeypatch.setenv("VIDEO_API_VOICE_RENDER_OVERLAP", "1")
     assert Settings().voice_render_overlap is True
+
+
+def test_stale_job_reaper_never_fails_a_job_within_two_task_time_limits(monkeypatch):
+    monkeypatch.delenv("VIDEO_API_STALE_JOB_HOURS", raising=False)
+    monkeypatch.delenv("VIDEO_API_TASK_TIME_LIMIT_SECONDS", raising=False)
+    # 10 h CPU limit (+5 min hard kill): running, or queued behind the running job.
+    assert Settings().stale_job_reap_hours == pytest.approx(2 * 36300 / 3600)
+    assert Settings(stale_job_hours=48).stale_job_reap_hours == 48
+    # A GPU deployment with a 1 h limit keeps VIDEO_API_STALE_JOB_HOURS.
+    assert Settings(task_time_limit_seconds=3600).stale_job_reap_hours == 6

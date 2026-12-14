@@ -195,6 +195,8 @@ export function engineLabel(engine: VoiceEngine | undefined): string {
   switch (engine) {
     case "kokoro":
       return "Kokoro";
+    case "qwen3":
+      return "Qwen3-TTS";
     case "moss":
       return "MOSS";
     case "openai":

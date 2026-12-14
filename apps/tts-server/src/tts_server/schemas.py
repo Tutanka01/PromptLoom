@@ -20,12 +20,13 @@ class BatchRequest(BaseModel):
     model: str | None = None
     model_revision: str | None = None
     consistent_voice: bool = True
-    # Base64 WAV used as the voice-cloning reference for every segment. When
-    # absent and consistent_voice=true, the first generated segment anchors
-    # the rest server-side.
+    # Base64 WAV used as the voice-cloning reference for every segment.
+    # Required by the qwen3 engine. MOSS only: when absent and
+    # consistent_voice=true, the first generated segment anchors the rest.
     reference_audio_b64: str | None = None
-    # Accepted for parity with the local engine's CLI; the native MOSS
-    # generator does not consume it.
+    # Exact transcript of the reference clip. qwen3 conditions on it (ICL
+    # mode; without it: explicit speaker-embedding-only fallback). MOSS
+    # ignores it.
     reference_text: str | None = None
 
 
@@ -35,6 +36,7 @@ class SyncRequest(BaseModel):
     model: str | None = None
     model_revision: str | None = None
     reference_audio_b64: str | None = None
+    reference_text: str | None = None
 
 
 class JobCreated(BaseModel):

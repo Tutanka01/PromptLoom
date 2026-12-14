@@ -5,3 +5,21 @@ name: promptloom
 include:
   - path: apps/video-api/compose.yaml
   - path: apps/studio/compose.yaml
+
+services:
+  # Speech server (apps/tts-server, Qwen3-TTS by default): the worker reaches
+  # it at http://tts:8100. CPU unless .env adds the GPU override:
+  # COMPOSE_FILE=compose.yaml:apps/tts-server/compose.gpu.yaml
+  # The ~4.5 GB checkpoint downloads into the tts_data volume on first use.
+  tts:
+    extends:
+      file: apps/tts-server/compose.yaml
+      service: tts
+    # Loopback only (status: curl localhost:8100/healthz); the worker uses the
+    # compose network. To serve other machines, run apps/tts-server standalone
+    # with TTS_SERVER_API_KEYS set.
+    ports: !override
+      - "127.0.0.1:${TTS_SERVER_HOST_PORT:-8100}:8100"
+
+volumes:
+  tts_data:

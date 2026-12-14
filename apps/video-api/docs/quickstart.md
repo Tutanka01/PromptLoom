@@ -50,6 +50,8 @@ Services lances :
 - `redis`: broker de queue.
 - `postgres`: base de metadonnees.
 - `studio`: interface web sur `http://localhost:3000`.
+- `tts`: serveur vocal Qwen3-TTS (voix par defaut), sur CPU sans GPU NVIDIA ;
+  il telecharge ~4,5 Go de poids au premier job (voir `docs/operations.md`).
 
 Verifie que l'API repond :
 
@@ -102,8 +104,9 @@ Parametres utiles :
 - `target_duration_seconds` est une cible de duree entre 20 et 900 secondes. La
   duree finale depend ensuite des WAV TTS reels et de `audio/en/durations.json`.
 - `quality_profile` vaut `standard` par defaut. `draft` est plus rapide mais force
-  Kokoro et convient surtout a EN/FR. Pour les autres langues europeennes, utilise
-  `standard` avec `VIDEO_API_VOICE_ENGINE=moss`. `high` ajoute la revue visuelle si
+  Kokoro et convient surtout a EN/FR. Pour les autres langues, utilise
+  `standard` : la voix par defaut (Qwen3) parle zh, en, de, fr, ru, pt, es, it ;
+  au-dela (arabe...), `VIDEO_API_VOICE_ENGINE=moss-remote` ou `moss`. `high` ajoute la revue visuelle si
   un modele vision est configure. `final` est un alias historique de `standard`.
 
 Reponse :
